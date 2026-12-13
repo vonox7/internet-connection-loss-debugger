@@ -11,8 +11,10 @@ moment** — your home router, the first hops of your ISP, and four destinations
 typical ISP reaches over different exits (Cloudflare 1.1.1.1, Google 8.8.8.8, OpenDNS
 208.67.222.222, Wikipedia 185.15.58.224; ICMP, TCP handshakes and UDP: DNS queries, plus STUN
 requests to Google's and Cloudflare's STUN servers, like video calls send) — 20 times per second.
-Every 10 minutes a public iperf3 server also sends a 30 Mbit/s UDP stream for 10 s, like a game
-stream: the small probes don't fill a queue, a stream does. Where the loss rate steps up and stays up for everything
+Every 23 s a public iperf3 server and your Mac also exchange a UDP stream for 10 s, like a call or
+a game stream (10 or 30 Mbit/s; down, up or both, in turn), with a quiet line in between: the
+small probes don't fill a queue, a stream does, and quiet vs load shows whether loss is about
+traffic at all. Where the loss rate steps up and stays up for everything
 behind it is where packets get lost.
 
 ## Quick start
@@ -63,8 +65,10 @@ its probes next to the normal ones they're compared with:
 - *real-time*: what a call or game stream would see: lost, or later than its buffer (40 ms game
   streaming, 80 ms video call), and gaps of several such packets in a row (a visible freeze),
   by length and per hour;
-- *stream test*: each 30 Mbit/s UDP test with its loss, worst 100 ms, glitches and jitter, and
-  how the probes did during the tests (more loss or latency under load: bufferbloat);
+- *quiet vs load*: each probe group's loss and added latency on the quiet line, under each kind
+  of stream test, and by your Mac's own measured traffic (more loss or latency only under load:
+  the line or a queue can't carry it; bufferbloat);
+- *stream test*: per rate and direction the stream's own loss, worst 100 ms, glitches and jitter;
 - *direction*: a server that resends a lost reply sooner than macOS resends a lost request
   (Google: ~0.3 s vs ~1 s) shows whether packets get lost on the way to you or from you;
 - *protocol*: ping, TCP handshake and UDP request to the same destination. Different loss
@@ -148,7 +152,8 @@ Analyze a saved run again with the current version (e.g. after an update of the 
 ./netdiag.py run --hops 8 --hosts 1.1.1.1 9.9.9.9
 ./netdiag.py run --no-tcp          # without the TCP handshakes
 ./netdiag.py run --no-udp          # without the UDP probes (DNS, STUN)
-./netdiag.py run --stream-rate 50M # stream test at 50 Mbit/s (default 30M, every 10 min, 10 s)
+./netdiag.py run --stream-rate 20M,60M --stream-dirs down,both   # other loads
+./netdiag.py run --stream-every 61 # fewer stream tests (default every 23 s, 10 s each, ~5 GB/h)
 ./netdiag.py run --no-stream       # without the stream test (it needs: brew install iperf3)
 ./netdiag.py run --no-extra        # without the big / marked / IPv6 extra probes
 ./netdiag.py run --status-cmd 'CMD' # log CMD's output every 5 min (status.txt), e.g. a
@@ -184,8 +189,10 @@ equipment is ruled out and the problem is on the line / ISP side.
   (a DNS query for a cached name, a STUN binding request); all stations get
   one probe per round at the same moment, so losses on a shared segment line up.
 - Stream test: `iperf3 -u -R` against public servers from iperf.fr (Scaleway first, another
-  port when one is busy), over IPv4 like the probes. Probe rounds during a test stay out of
-  the events, the loss over time and the timer search.
+  port when one is busy), over IPv4 like the probes. Every 23 s, a prime, so the tests can't
+  line up with a timer on the path. Probe rounds during a test stay out of the events, the loss
+  over time, the timer search (it counts quiet time only) and the trends; they're compared in
+  quiet vs load instead.
 - Localization like `mtr`, but with a check that two destinations losing in the same round
   happens far more often than chance (real shared loss, not ICMP rate limiting).
 - Periodicity: for every interval and phase, counts cycles with a loss at that moment,

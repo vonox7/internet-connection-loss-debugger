@@ -18,8 +18,10 @@ has its own IP, pass it via --ont.
 `run` traces the first hops towards 1.1.1.1, then sends one probe to the home
 router, each traced hop and the internet hosts at the same moment: ping (ICMP), a
 TCP handshake and a UDP request (DNS query, STUN like video calls) to the hosts.
-Every 10 minutes a public iperf3 server sends a 30 Mbit/s UDP stream for 10 s, like a
-game stream (needs iperf3: brew install iperf3; --no-stream turns it off). Where the
+Every 23 s a public iperf3 server and this Mac exchange a UDP stream for 10 s (10 or 30
+Mbit/s; down, up or both, in turn), like a call or a game stream; the probes in between run
+on a quiet line, so loss and latency can be compared quiet vs loaded (needs iperf3: brew
+install iperf3; --no-stream turns it off). Where the
 loss rate steps up and stays up for everything behind it is where packets get
 lost:
 
@@ -542,8 +544,16 @@ STREAM_SERVERS = (("ping.online.net", range(5200, 5210), "Scaleway Paris"),
                   ("speedtest1.serverius.net", (5002,), "Serverius NL"),
                   ("speedtest2.serverius.net", (5002,), "Serverius NL"),
                   ("speedtest3.serverius.net", (5002,), "Serverius NL"))
+# per test: down* = server → you (packets, lost, ... are that direction, None if the test was
+# upload only), up_* = you → server; "dir" is down, up or both (missing in older runs: down)
 STREAM_FIELDS = ("start", "end", "server", "addr", "rate_mbps", "secs", "packets", "lost",
-                 "loss_pct", "jitter_ms", "worst_100ms_pct", "glitches", "error")
+                 "loss_pct", "jitter_ms", "worst_100ms_pct", "glitches", "error", "dir", "got_mbps",
+                 "up_packets", "up_lost", "up_loss_pct", "up_jitter_ms", "up_got_mbps")
+STREAM_DIRS = {"down": ["-R"], "up": [], "both": ["--bidir"]}
+DIR_ARROW = {"down": "↓", "up": "↑", "both": "↕"}
+# this Mac's own traffic (Mbit/s, down + up): the levels quiet vs load is also told by
+TRAFFIC_LEVELS = (("traffic < 1 Mbit/s", 1), ("traffic 1–10 Mbit/s", 10),
+                  ("traffic 10–50 Mbit/s", 50), ("traffic ≥ 50 Mbit/s", math.inf))
 # a 100 ms slice of the stream that lost this share of its packets shows as a glitch
 GLITCH_PCT = 5
 
@@ -572,11 +582,11 @@ def ipv4_of(host):
         return host
 
 
-def stream_test(servers, mbps, secs, prefer=0):
-    """One UDP stream test: the server sends `mbps` Mbit/s of 1200-byte UDP packets to this
-    Mac for `secs` seconds. Tries the servers from `prefer` on, other ports when busy.
-    Returns a dict with STREAM_FIELDS (error set and no loss if no server ran it) and the
-    index of the server that ran it."""
+def stream_test(servers, mbps, secs, prefer=0, direction="down"):
+    """One UDP stream test: `mbps` Mbit/s of 1200-byte UDP packets for `secs` seconds, from
+    the server to this Mac (down), the other way (up) or both at once. Tries the servers
+    from `prefer` on, other ports when busy. Returns a dict with STREAM_FIELDS (error set and
+    no loss if no server ran it) and the index of the server that ran it."""
     start = time.time()
     order = servers[prefer:] + servers[:prefer]
     error = "no server"
@@ -591,8 +601,9 @@ def stream_test(servers, mbps, secs, prefer=0):
                 break
             try:
                 out = subprocess.run(
-                    ["iperf3", "-c", addr, "-p", str(port), "-u", "-R", "-b", f"{mbps}M", "-l", "1200",
-                     "-t", str(secs), "-i", "0.1", "-J", "--connect-timeout", "3000"],
+                    ["iperf3", "-c", addr, "-p", str(port), "-u", *STREAM_DIRS[direction], "-b",
+                     f"{mbps}M", "-l", "1200", "-t", str(secs), "-i", "0.1", "-J",
+                     "--connect-timeout", "3000"],
                     capture_output=True, text=True, timeout=secs + 20).stdout
                 d = json.loads(out)
             except (subprocess.TimeoutExpired, ValueError, OSError) as e:
@@ -603,26 +614,57 @@ def stream_test(servers, mbps, secs, prefer=0):
                 if "busy" in d["error"]:
                     continue    # another port of the same server
                 break
-            s = d["end"]["sum"]
-            slices = [i["sum"] for i in d.get("intervals", []) if i["sum"].get("packets")]
-            share = [100 * x["lost_packets"] / (x["packets"] + x["lost_packets"])
-                     for x in slices if x["packets"] + x["lost_packets"]]
-            return {"start": start, "end": time.time(), "server": place, "addr": f"{addr}:{port}",
-                    "rate_mbps": mbps, "secs": secs, "packets": s["packets"],
-                    "lost": s["lost_packets"], "loss_pct": s["lost_percent"],
-                    "jitter_ms": s["jitter_ms"], "worst_100ms_pct": max(share, default=0.0),
-                    "glitches": sum(1 for x in share if x >= GLITCH_PCT), "error": ""}, \
-                (prefer + k) % len(servers)
+            r = {k2: None for k2 in STREAM_FIELDS}
+            r.update(start=start, end=time.time(), server=place, addr=f"{addr}:{port}",
+                     rate_mbps=mbps, secs=secs, error="", dir=direction)
+            e = d["end"]
+            # what this Mac received: the normal sum (down), the reverse one (both)
+            down = {"down": e.get("sum"), "both": e.get("sum_received_bidir_reverse")}.get(direction)
+            if down:
+                key = "sum_bidir_reverse" if direction == "both" else "sum"
+                slices = [i[key] for i in d.get("intervals", []) if i.get(key, {}).get("packets")]
+                share = [100 * x["lost_packets"] / x["packets"] for x in slices
+                         if x.get("lost_packets") is not None]
+                r.update(packets=down["packets"], lost=down["lost_packets"],
+                         loss_pct=down["lost_percent"], jitter_ms=down["jitter_ms"],
+                         got_mbps=down["bits_per_second"] / 1e6,
+                         worst_100ms_pct=max(share, default=0.0),
+                         glitches=sum(1 for x in share if x >= GLITCH_PCT))
+            up = e.get("sum_received") if direction != "down" else None
+            if up:      # the server's count of what it received (totals only)
+                r.update(up_packets=up["packets"], up_lost=up["lost_packets"],
+                         up_loss_pct=up["lost_percent"], up_jitter_ms=up["jitter_ms"],
+                         up_got_mbps=up["bits_per_second"] / 1e6)
+            return r, (prefer + k) % len(servers)
         if tries > 25:
             break
-    return {"start": start, "end": time.time(), "server": "", "addr": "", "rate_mbps": mbps,
-            "secs": secs, "packets": 0, "lost": 0, "loss_pct": None, "jitter_ms": None,
-            "worst_100ms_pct": None, "glitches": None, "error": error}, prefer
+    r = {k2: None for k2 in STREAM_FIELDS}
+    r.update(start=start, end=time.time(), server="", addr="", rate_mbps=mbps, secs=secs,
+             error=error, dir=direction)
+    return r, prefer
+
+
+def test_loss(r):
+    """A stream test's loss in %, both directions together; None if it didn't run."""
+    if r.get("error"):
+        return None
+    lost = (r.get("lost") or 0) + (r.get("up_lost") or 0)
+    sent = (r.get("packets") or 0) + (r.get("up_packets") or 0)
+    return 100 * lost / sent if sent else None
+
+
+def stream_key(r):
+    """The load of a test, e.g. 'down 30 Mbit/s'."""
+    return f"{r.get('dir') or 'down'} {r['rate_mbps']:g} Mbit/s"
 
 
 def stream_window(r):
-    """The wall times around a stream test whose probe rounds feel its load."""
-    return (r["start"] - 0.5, (r["end"] or r["start"] + r["secs"]) + 2)
+    """(start, end, load) of a stream test: the probe rounds sent in between feel its load
+    (from the moment iperf3 starts to just after it ended: the queues empty in milliseconds).
+    A test that found no server put no load on the line: an empty window."""
+    if r["error"]:
+        return (r["start"], r["start"], stream_key(r))
+    return (r["start"], r["end"] + 0.3, stream_key(r))
 
 
 def save_stream(out_dir, r):
@@ -645,8 +687,9 @@ def load_stream(folder):
             for row in csv.DictReader(f):
                 r = {}
                 for k in STREAM_FIELDS:
-                    v = row.get(k, "")
-                    r[k] = v if k in ("server", "addr", "error") else (float(v) if v != "" else None)
+                    v = row.get(k) or ""
+                    r[k] = v if k in ("server", "addr", "error", "dir") else (float(v) if v else None)
+                r["dir"] = r["dir"] or "down"
                 out.append(r)
     return out
 
@@ -1388,6 +1431,18 @@ class EventTracker:
         self.rt = {t.name: [0, 0, 0, 0] for t in self.rt_targets}
         self.gaps, self.gap_run = Counter(), Counter()
         self.stream_rounds = 0      # rounds during a stream test (left out of the analysis)
+        # quiet vs load: {"quiet" / a stream test's load / a traffic level: {probe group:
+        # [probes, lost, {ms slower than quiet: count}]}}, see _tally_load
+        self.load, self.load_rounds = {}, Counter()
+        self._level_wait = deque()  # rounds waiting for this Mac's traffic of their second
+        hops = [t for t in prober.targets if not t.extra and RANK_HOP <= t.rank < RANK_DEST
+                and is_icmp(t)]
+        groups = [("home network", [t for t in prober.targets if not t.extra and t.rank <= RANK_ONT
+                                    and is_icmp(t)]),
+                  ("ISP first hop", [min(hops, key=lambda t: t.rank)] if hops else []),
+                  ("internet", [t for t in main if not t.udp or t.udp == DNS_PORT]),
+                  ("calls (STUN)", [t for t in main if t.udp and t.udp != DNS_PORT])]
+        self.load_groups = [(g, m) for g, m in groups if m]
         self.tz = time.localtime().tm_gmtoff      # buckets start on the local minute
         # per round with a loss on the ISP side (after the home router / ONT): (send time,
         # share of those targets) for ICMP lost, TCP lost, TCP resent and UDP lost
@@ -1419,27 +1474,36 @@ class EventTracker:
             # RTTs in 0.5 ms bins], for the Trends views
             b = int((self.p.send_t[n] + self.tz) // TREND_S)
             # during a stream test the probes feel its load: they're compared in the Tests
-            # tab, but stay out of events, the loss over time, the timers and the real-time view
+            # tab (quiet vs load), but stay out of events, the loss over time, the timers, the
+            # trends and the real-time view, which all describe the quiet line
+            ts = self.p.send_t[n]
             w = self.p.stream_windows
-            i = bisect.bisect_right(w, (self.p.send_t[n], math.inf)) - 1
-            loaded = i >= 0 and self.p.send_t[n] <= w[i][1]
+            i = bisect.bisect_right(w, (ts, math.inf)) - 1
+            loaded = i >= 0 and ts < w[i][1]
             self.stream_rounds += loaded
             for t in self.p.targets:
+                v = t.rtt[n]
+                if v is None:
+                    self.lost[t.name] += 1
+                elif v is RESENT:
+                    self.resent[t.name] += 1
+                if loaded:
+                    continue
                 h = self.hist[t.name].get(b)
                 if h is None:
                     # [rounds, lost, resent, resent quickly, RTT bins, > 40 ms late, > 80 ms late]
                     h = self.hist[t.name][b] = [0, 0, 0, 0, Counter(), 0, 0]
                 h[0] += 1
-                v = t.rtt[n]
                 if v is None:
-                    self.lost[t.name] += 1
                     h[1] += 1
                 elif v is RESENT:
-                    self.resent[t.name] += 1
                     h[2] += 1
                     h[3] += t.resend_ms.get(n, 1000) < 900
                 elif isinstance(v, float):
                     h[4][int(v * 2)] += 1          # 0.5 ms bins
+            # quiet vs load: by the stream test running, and by this Mac's measured traffic
+            self._tally_load(w[i][2] if loaded else "quiet", n)
+            self._level_wait.append(n)
             alive = [t for t in targets if t.name not in self.dead]
             if loaded:      # a gap doesn't run on across a stream test
                 for name in list(self.gap_run):
@@ -1490,7 +1554,51 @@ class EventTracker:
             for name, w in self.windows.items():
                 if len(w) >= 20 and (n % 200 == 0 or name not in self.base):
                     self.base[name] = statistics.median(w)
+        # this Mac's traffic is sampled every second: a round counts once its second is in
+        while self._level_wait:
+            n = self._level_wait[0]
+            level = self._traffic_level(self.p.send_t[n])
+            if level is None and self.p.traffic and self.p.traffic[-1][0] <= self.p.send_t[n] \
+                    and not getattr(self.p, "replay", False):
+                break           # not measured yet
+            self._level_wait.popleft()
+            if level:
+                self._tally_load(level, n)
         self.done = max(self.done, upto)
+
+    def _tally_load(self, key, n):
+        """Count round n for a load state (or traffic level): per probe group [probes,
+        lost, {ms slower than the quiet median: count}, rounds, rounds with a loss]. Rounds
+        with a loss decide whether loss differs: one short outage hits all probes of a round."""
+        st = self.load.setdefault(key, {})
+        self.load_rounds[key] += 1
+        for group, members in self.load_groups:
+            g = st.get(group)
+            if g is None:
+                g = st[group] = [0, 0, Counter(), 0, 0]
+            lost0 = g[1]
+            for t in members:
+                if t.name in self.dead:
+                    continue
+                v = t.rtt[n]
+                g[0] += 1
+                if is_lost(v):
+                    g[1] += 1
+                elif isinstance(v, float) and t.name in self.base:
+                    g[2][round(v - self.base[t.name])] += 1
+            g[3] += 1
+            g[4] += g[1] > lost0
+
+    def _traffic_level(self, ts):
+        """This Mac's traffic (down + up, without the probes) in the second around ts, as a
+        level from TRAFFIC_LEVELS; None if not measured."""
+        tr = self.p.traffic
+        j = bisect.bisect_left(tr, (ts,))
+        if not 0 < j < len(tr):
+            return None
+        a, b = tr[j - 1], tr[j]
+        mbps = (b[1] - a[1] + b[2] - a[2]) * 8 / 1e6 / max(0.1, b[0] - a[0]) - 2 * self.p.probe_kbps / 1000
+        return next(label for label, top in TRAFFIC_LEVELS if mbps < top)
 
     def _feed(self, kind, n, bad, alive):
         ev = self.open.get(kind)
@@ -1517,7 +1625,8 @@ class EventTracker:
         if self.done and (force or time.time() - self._period_at > 10):
             self._period_at = time.time()
             self.periodic = find_period(self.loss_t, self.p.send_t[0],
-                                        self.p.send_t[self.done - 1], self.p.interval)
+                                        self.p.send_t[self.done - 1], self.p.interval,
+                                        windows=[w[:2] for w in self.p.stream_windows])
         return self.periodic
 
     def tally(self, kind="loss"):
@@ -1682,7 +1791,8 @@ def interval_blocks(prober, tracker, use_color, window_s=300):
         return cache[1]
     done = tracker.done
     end = prober.send_t[done - 1] if done else now
-    job = (list(tracker.loss_t), prober.send_t[0] if done else now, end, prober.interval, window_s)
+    job = (list(tracker.loss_t), prober.send_t[0] if done else now, end, prober.interval, window_s,
+           5, [w[:2] for w in prober.stream_windows])
     if cache is not None:
         # long runs take seconds to scan: do it in another process, so it neither holds up
         # the drawing nor takes CPU time (the interpreter lock) from the probe threads
@@ -1703,20 +1813,40 @@ def _ignore_sigint():
     signal.signal(signal.SIGINT, signal.SIG_IGN)     # Ctrl+C is the main process's business
 
 
-def scan_views(loss_t, first, end, interval, window_s, guesses=5):
+def stream_grid(windows):
+    """The stream tests' interval in whole seconds (None if fewer than 3 tests)."""
+    starts = [w[0] for w in windows if w[1] > w[0]]
+    if len(starts) < 3:
+        return None
+    return max(1, round(statistics.median(b - a for a, b in zip(starts, starts[1:]))))
+
+
+def loaded_share(windows, start, end):
+    """Share of [start, end] under a stream test's load."""
+    busy = sum(max(0.0, min(b, end) - max(a, start)) for a, b, *_ in windows)
+    return min(0.9, busy / max(1e-9, end - start))
+
+
+def scan_views(loss_t, first, end, interval, window_s, guesses=5, windows=()):
     """Loss intervals for the whole run and, once it's long enough, the last `window_s`
     seconds (None: whole run only): [(label, start, end, interval, losses, candidates)].
     Candidates: all (possibly) significant ones, filled up to `guesses` with the best others."""
     views = [("whole run", first)]
     if window_s and end - first > 2 * window_s:   # the moment of a timer can drift
         views.append((f"last {window_s // 60} min", end - window_s))
+    # stream tests: their rounds' losses aren't in loss_t, so only the quiet time counts. On
+    # their own grid (every 23 s) the quiet part is always at the same moment of the cycle:
+    # that interval and its multiples can't be told from the tests' rhythm, so skip them
+    grid = stream_grid(windows)
     out = []
     for label, start in views:
+        loaded = loaded_share(windows, start, end)
         times = [t for t in loss_t if t >= start]
         n = len([t for i, t in enumerate(times) if not i or t - times[i - 1] > 0.3])
         found, masked = [], 0.0
         while len(found) < 8:
-            cands = period_scan(times, start, end, interval, masked=masked)
+            cands = period_scan(times, start, end, interval, masked=masked, loaded=loaded,
+                                skip=grid)
             if not cands or (len(found) >= guesses and not significance(cands[0])):
                 break       # the best guesses, plus any further (possibly) significant ones
             cands[0]["drift"] = phase_drift(cands[0], times)
@@ -1807,7 +1937,7 @@ def at_timer(c, t):
     return abs(d) <= c["window"]
 
 
-def loss_by_time(losses, start, end, interval, timers, size):
+def loss_by_time(losses, start, end, interval, timers, size, windows=()):
     """Loss per wall-clock bucket of `size` seconds: [bucket start, probe rounds, lost probes
     (in rounds), of those per timer], from (time, share of the ISP-side probes lost) per round.
     A round at several timers' moments counts for the first."""
@@ -1819,6 +1949,17 @@ def loss_by_time(losses, start, end, interval, timers, size):
         buckets.append([b, max(1.0, (min(b + size, end) - max(b, start)) / interval), 0,
                         [0] * len(timers)])
         b += size
+    for a, b, *_ in windows:      # rounds under a stream test's load don't count
+        a, b = max(a, start), min(b, end)
+        while a < b:
+            i = int((a - first) // size)
+            if not 0 <= i < len(buckets):
+                break
+            e = min(b, first + (i + 1) * size)
+            buckets[i][1] -= (e - a) / interval
+            a = e
+    for row in buckets:
+        row[1] = max(1.0, row[1])
     for t, share in losses:
         i = int((t - first) // size)
         if t < start or not 0 <= i < len(buckets):
@@ -1886,7 +2027,7 @@ def bar_chart(cols, start, use_color, height, axis, colors):
     return rows
 
 
-def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
+def loss_blocks(isp, start, end, interval, timers, size, use_color, live, windows=()):
     """ICMP and TCP loss of the ISP-side targets: [(title, chart columns, chart colors,
     legend, [(row label, legend color, label color, [% per hour])], hour starts)].
     ICMP is split into the regular timers and the rest, TCP into resent and lost."""
@@ -1896,8 +2037,8 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
     pct = lambda n, rounds: 100 * n / rounds
     out = []
     if isp["icmp"] or not (isp["tcp_lost"] or isp["tcp_resent"] or isp.get("udp")):
-        b = loss_by_time(isp["icmp"], start, end, interval, sig, size)
-        h = loss_by_time(isp["icmp"], start, end, interval, timers, 3600)
+        b = loss_by_time(isp["icmp"], start, end, interval, sig, size, windows)
+        h = loss_by_time(isp["icmp"], start, end, interval, timers, 3600, windows)
         rows = [("loss", "", "1", [pct(x[2], x[1]) for x in h]),
                 ("random", "1;31", "", [pct(x[2] - sum(x[3]), x[1]) for x in h])]
         for k, c in enumerate(timers):
@@ -1915,10 +2056,10 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
                                             pct(x[2] - sum(x[3]), x[1])]) for x in b],
                     (TIMER_COLOR, OTHER_TIMER_COLOR, "1;31"), legend, rows, [x[0] for x in h]))
     if isp["tcp_lost"] or isp["tcp_resent"]:
-        lb = loss_by_time(isp["tcp_lost"], start, end, interval, [], size)
-        rb = loss_by_time(isp["tcp_resent"], start, end, interval, [], size)
-        lh = loss_by_time(isp["tcp_lost"], start, end, interval, [], 3600)
-        rh = loss_by_time(isp["tcp_resent"], start, end, interval, [], 3600)
+        lb = loss_by_time(isp["tcp_lost"], start, end, interval, [], size, windows)
+        rb = loss_by_time(isp["tcp_resent"], start, end, interval, [], size, windows)
+        lh = loss_by_time(isp["tcp_lost"], start, end, interval, [], 3600, windows)
+        rh = loss_by_time(isp["tcp_resent"], start, end, interval, [], 3600, windows)
         rows = [("loss", "", "1", [pct(l[2] + r[2], l[1]) for l, r in zip(lh, rh)]),
                 ("resent", WARN, "", [pct(r[2], r[1]) for r in rh]),
                 ("lost", "1;31", "", [pct(l[2], l[1]) for l in lh])]
@@ -1928,8 +2069,8 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
                                          for l, r in zip(lb, rb)],
                     ("1;31", WARN), legend, rows, [x[0] for x in lh]))
     if isp.get("udp"):
-        b = loss_by_time(isp["udp"], start, end, interval, [], size)
-        h = loss_by_time(isp["udp"], start, end, interval, [], 3600)
+        b = loss_by_time(isp["udp"], start, end, interval, [], size, windows)
+        h = loss_by_time(isp["udp"], start, end, interval, [], 3600, windows)
         rows = [("loss", "1;31", "1", [pct(x[2], x[1]) for x in h])]
         legend = color("█", "1;31", use_color) + " lost (UDP isn't resent: a video call or game " \
                                                   "stream just misses it)"
@@ -1938,18 +2079,20 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
     return out
 
 
-def loss_over_time(isp, start, end, interval, timers, cols, use_color, live, height=5):
+def loss_over_time(isp, start, end, interval, timers, cols, use_color, live, height=5, windows=()):
     """The loss-over-time section: per protocol a chart and the loss per hour (live: next
     to each other, hours as columns; report: below each other, hours as rows)."""
-    what = "average loss of the targets after your router / ONT (the ISP side)"
+    what = ("average loss of the targets after your router / ONT (the ISP side)"
+            + (", quiet line only" if windows else ""))
     if live:
         # the protocols side by side if they fit, else fewer per row
-        n = len(loss_blocks(isp, start, end, interval, [], 3600, False, True))
+        n = len(loss_blocks(isp, start, end, interval, [], 3600, False, True, windows))
         for per_row in range(n, 0, -1):
             width = (cols - 1) // per_row - (2 if per_row > 1 else 0)
             size = bucket_size(start, end, width)
             blocks = [_live_block(b, start, width, use_color, height)
-                      for b in loss_blocks(isp, start, end, interval, timers, size, use_color, True)]
+                      for b in loss_blocks(isp, start, end, interval, timers, size, use_color, True,
+                                           windows)]
             if per_row == 1 or all(max(map(vis_len, b)) <= width for b in blocks):
                 break
         out = [headline(f"Loss over time · {what}, {size // 60} min per column", cols, use_color)]
@@ -1962,7 +2105,7 @@ def loss_over_time(isp, start, end, interval, timers, cols, use_color, live, hei
     size = bucket_size(start, end, cols)
     out = [color(f"  {what}, {size // 60} min per column", HELP, use_color)]
     for title, chart, colors, legend, rows, hours in loss_blocks(
-            isp, start, end, interval, timers, size, use_color, False):
+            isp, start, end, interval, timers, size, use_color, False, windows):
         out += ["", "  " + title] + bar_chart(chart, start, use_color, 5, True, colors)
         out += ["        " + legend, ""]
         out.append(color("  hour " + "".join(f"{r[0]:>{max(8, len(r[0]) + 2)}}" for r in rows),
@@ -2037,12 +2180,12 @@ def realtime_text(prober, tracker):
     return (f"{names}: lost {pc(1)} · lost or > 40 ms late {pc(2)} (game streaming) · lost or "
             f"> 80 ms late {pc(3)} (video call) · gaps (lost or > 80 ms late in a row): "
             + ", ".join(parts) + (f", longest {max(gaps) * iv * 1000:.0f} ms" if gaps else "")
-            + (f" · gaps of 100 ms or more (a visible freeze): {freezes / hours:.1f} per hour and "
-               "stream" if hours >= 0.1 else ""))
+            + (f" · gaps of 100 ms or more (a visible freeze): {freezes / hours:.1f} per hour"
+               if hours >= 0.1 else ""))
 
 
 def stream_text(prober, tracker):
-    """The stream tests so far, and what their load did to the probes."""
+    """The stream tests so far: per load, how much of the stream got lost."""
     tests = prober.stream
     if not tests:
         return "running the first test" if prober.stream_now else None
@@ -2050,49 +2193,144 @@ def stream_text(prober, tracker):
     failed = len(tests) - len(ok)
     if not ok:
         return f"no server ran a test ({failed} tried; last: {tests[-1]['error']})"
-    loss = sorted(r["loss_pct"] for r in ok)
-    worst = max(ok, key=lambda r: r["loss_pct"])
-    secs = sum(r["secs"] for r in ok)
-    glitches = sum(r["glitches"] or 0 for r in ok)
-    text = (f"{len(ok)} test{'s' if len(ok) > 1 else ''} at {ok[-1]['rate_mbps']:g} Mbit/s, {ok[-1]['secs']:g} s each: lost "
-            f"median {statistics.median(loss):.2f}%, worst {worst['loss_pct']:.2f}% at "
-            f"{time.strftime('%H:%M', time.localtime(worst['start']))}; glitches (100 ms that lost ≥ {GLITCH_PCT}%) "
-            f"{glitches} in {secs:.0f} s, {3600 * glitches / secs:.0f} per hour of streaming; "
-            f"jitter median {statistics.median(r['jitter_ms'] for r in ok):.2f} ms"
-            + (f"; {failed} found no free server" if failed else ""))
-    # the UDP probes during the tests vs otherwise: loss, and latency (bufferbloat)
-    probes = [t for t in tracker.rt_targets if t.name not in tracker.dead]
-    done, st = tracker.done, prober.send_t
-    rounds = set()
-    for a, b in prober.stream_windows:
-        rounds.update(range(bisect.bisect_left(st, a, 0, done), bisect.bisect_right(st, b, 0, done)))
-    if probes and rounds and done > len(rounds):
-        lost_in = sum(1 for t in probes for n in rounds if t.rtt[n] is None)
-        lost_all = sum(tracker.lost[t.name] for t in probes)
-        k, m = len(rounds) * len(probes), (done - len(rounds)) * len(probes)
-        slower = [t.rtt[n] - tracker.base[t.name] for t in probes if t.name in tracker.base
-                  for n in rounds if isinstance(t.rtt[n], float)]
-        text += (f" · during the tests the probes ({', '.join(t.label or t.name for t in probes)}) "
-                 f"lost {100 * lost_in / k:.2f}% (otherwise {100 * (lost_all - lost_in) / m:.2f}%"
-                 + (", clearly more" if differs(lost_in, k, lost_all - lost_in, m) else "") + ")"
-                 + (f" and answered {statistics.median(slower):+.1f} ms slower (median; a lot = "
-                    "bufferbloat: a queue that fills up under load)" if slower else ""))
-    return text
+    by = {}
+    for r in ok:
+        by.setdefault(stream_key(r), []).append(r)
+    parts = []
+    for key, rs in by.items():
+        loss = [test_loss(r) for r in rs]
+        worst = max(rs, key=test_loss)
+        down = [r for r in rs if r["packets"]]
+        glitches = sum(r["glitches"] or 0 for r in down)
+        secs = sum(r["secs"] for r in down)
+        slow = [r for r in rs if any(g is not None and g < 0.9 * r["rate_mbps"]
+                                     for g in (r["got_mbps"], r["up_got_mbps"]))]
+        parts.append(f"{DIR_ARROW[rs[0]['dir']]} {key}: {len(rs)}× lost median "
+                     f"{statistics.median(loss):.2f}%, worst {test_loss(worst):.2f}% at "
+                     f"{time.strftime('%H:%M', time.localtime(worst['start']))}"
+                     + (f", glitches {3600 * glitches / secs:.0f} per hour" if secs else "")
+                     + (f", {len(slow)}× didn't reach the rate (the line or the server is slower)"
+                        if slow else ""))
+    return (" · ".join(parts) + f" (glitch: 100 ms of the downstream that lost ≥ {GLITCH_PCT}%)"
+            + (f" · {failed} found no free server" if failed else ""))
+
+
+def more_loss(g, q, tests):
+    """Did a probe group lose clearly more under a load (g) than quiet (q)? Rounds with a loss
+    against the quiet rate: binomial tail under 1% after correcting for `tests` comparisons."""
+    if not g or not q or not g[3] or not q[3]:
+        return False
+    p = (q[4] + 1) / (q[3] + 2)
+    return g[4] / g[3] > p and binom_tail(g[3], g[4], p) * tests < 0.01
+
+
+def load_tests(tracker):
+    """Number of load × probe group comparisons (for the correction in more_loss)."""
+    return max(1, (len(tracker.load) - 1) * len(tracker.load_groups))
+
+
+def load_rows(tracker, use_color):
+    """Quiet vs load: per load state (the stream tests, this Mac's own traffic) the probe
+    groups' loss and how much slower they answered than on the quiet line."""
+    groups = [g for g, _ in tracker.load_groups]
+    if not tracker.load or len(tracker.load) < 2:
+        return []
+    def cell(g):
+        if not g or not g[0]:
+            return f"{'-':>8}{'':>12}"
+        lat = ""
+        c = g[2]
+        if c:
+            k, acc, n = sorted(c), 0, sum(c.values())
+            p50 = p95 = None
+            for v in k:
+                acc += c[v]
+                if p50 is None and acc >= n / 2:
+                    p50 = v
+                if acc >= 0.95 * n:
+                    p95 = v
+                    break
+            lat = f"{p50:+d}/{p95:+d}"
+        return f"{100 * g[1] / g[0]:7.2f}%{lat:>12}"
+    head = f"  {'':<22}{'rounds':>8}" + "".join(f"{g[:19]:>21}" for g in groups)
+    out = [color(head, GREY, use_color),
+           color(f"  {'':<22}{'':>8}" + "".join(f"{'loss':>9}{'+ms p50/p95':>12}" for _ in groups),
+                 GREY, use_color)]
+    quiet = tracker.load.get("quiet")
+    order = (["quiet"] + sorted((k for k in tracker.load if k != "quiet" and not k.startswith("traffic")),
+                                key=lambda k: (k.split()[0] != "down", k.split()[0] != "up",
+                                               float(k.split()[1])))
+             + [label for label, _ in TRAFFIC_LEVELS if label in tracker.load])
+    for key in order:
+        st = tracker.load[key]
+        n = tracker.load_rounds[key]
+        row = f"  {(DIR_ARROW.get(key.split()[0], '') + ' ' + key).strip():<22}{n:>8}"
+        for gname in groups:
+            g = st.get(gname)
+            text = cell(g)
+            q = quiet.get(gname) if quiet else None
+            if key != "quiet" and more_loss(g, q, load_tests(tracker)):
+                text = color(text, "1;31", use_color)     # clearly more loss than quiet
+            row += " " * (21 - vis_len(text)) + text
+        out.append(row)
+    return out
+
+
+def load_text(tracker):
+    """The verdict of quiet vs load: does loss or latency go up with the traffic?"""
+    quiet = tracker.load.get("quiet")
+    if not quiet:
+        return None
+    loads = {k: v for k, v in tracker.load.items() if k != "quiet" and not k.startswith("traffic")}
+    if not loads:
+        return None
+    out = []
+    for gname, _ in tracker.load_groups:
+        q = quiet.get(gname)
+        if not q or not q[0]:
+            continue
+        worse = [k for k, st in loads.items() if more_loss(st.get(gname), q, load_tests(tracker))]
+        lat = []
+        for k, st in loads.items():
+            c = st.get(gname, [0, 0, Counter()])[2]
+            n = sum(c.values())
+            if n:
+                acc = 0
+                for v in sorted(c):
+                    acc += c[v]
+                    if acc >= n / 2:
+                        if v >= 10:
+                            lat.append(f"{k} +{v} ms")
+                        break
+        text = f"{gname}: " + (f"clearly more loss under {', '.join(worse)}" if worse
+                               else "no clear difference in loss")
+        if lat:
+            text += f"; answers slower under load (bufferbloat): {', '.join(lat)}"
+        out.append(text)
+    return " · ".join(out)
 
 
 def stream_rows(prober, use_color, last=None):
     """One line per stream test (the last `last` of them)."""
     out = []
     for r in prober.stream[-last if last else 0:]:
-        head = f"  {time.strftime('%H:%M', time.localtime(r['start']))}  "
+        head = f"  {time.strftime('%H:%M:%S', time.localtime(r['start']))}  "
         if r["error"]:
             out.append(color(head + f"no test: {r['error']}", GREY, use_color))
             continue
-        loss = f"lost {r['loss_pct']:5.2f}%"
-        out.append(head + f"{r['server']:<15} {r['rate_mbps']:g} Mbit/s {r['secs']:g} s  "
-                   + (color(loss, "1;31", use_color) if r["loss_pct"] >= 0.5 else loss)
-                   + f"  worst 100 ms {r['worst_100ms_pct']:5.1f}%  glitches {r['glitches']:g}"
-                   f"  jitter {r['jitter_ms']:.2f} ms")
+        parts = []
+        if r["packets"]:
+            loss = f"↓ lost {r['loss_pct']:5.2f}%"
+            parts.append((color(loss, "1;31", use_color) if r["loss_pct"] >= 0.5 else loss)
+                         + f" worst 100 ms {r['worst_100ms_pct']:5.1f}% jitter {r['jitter_ms']:.2f} ms"
+                         + (f" got {r['got_mbps']:.1f}" if r["got_mbps"] is not None else ""))
+        if r["up_packets"]:
+            loss = f"↑ lost {r['up_loss_pct']:5.2f}%"
+            parts.append((color(loss, "1;31", use_color) if r["up_loss_pct"] >= 0.5 else loss)
+                         + f" jitter {r['up_jitter_ms']:.2f} ms"
+                         + (f" got {r['up_got_mbps']:.1f}" if r["up_got_mbps"] is not None else ""))
+        out.append(head + f"{r['server']:<15} {DIR_ARROW[r['dir']]} {r['rate_mbps']:g} Mbit/s "
+                   f"{r['secs']:g} s   " + "   ".join(parts))
     return out
 
 
@@ -2151,6 +2389,9 @@ def comparisons(prober, tracker):
     st = stream_text(prober, tracker)
     if st:
         out.append(("Stream test", st))
+    lt = load_text(tracker)
+    if lt:
+        out.append(("Quiet vs load", lt))
     v6 = [(by.get(a), by.get(b)) for a, b in (
         (next((t.name for t in prober.targets if RANK_HOP <= t.rank < RANK_DEST and is_icmp(t)
                and not t.extra), None), "v6-isp"), ("1.1.1.1", "v6-cloudflare"), ("8.8.8.8", "v6-google"))]
@@ -2194,7 +2435,7 @@ def comparisons(prober, tracker):
         f" (last: {max(changes, key=lambda c: c[1])[0].name} at {clock(max(c[1] for c in changes))})"
         if changes else "") + " (the reply's TTL counts the routers on the way: a change = a new route)"
     out.append(("Routes", routes))
-    order = ["Real-time", "Stream test", "Direction", "Protocol", "Packet size", "Priority marking",
+    order = ["Real-time", "Quiet vs load", "Stream test", "Direction", "Protocol", "Packet size", "Priority marking",
              "IPv4 vs IPv6"]
     out.sort(key=lambda o: order.index(o[0]) if o[0] in order else len(order))
     if prober.clock_checks:
@@ -2303,9 +2544,12 @@ def trends(prober, tracker, link_samples=()):
             ("lost or > 80 ms late", share(tot(1, 6), tot(0)))]))
     ok = [r for r in prober.stream if not r["error"]]
     if ok:
-        groups.append((f"UDP stream test ({ok[-1]['rate_mbps']:g} Mbit/s)", "%", [
-            ("lost", per_bucket([(r["start"], r["loss_pct"]) for r in ok],
-                                lambda v: statistics.mean(x[1] for x in v)))]))
+        loads = sorted({stream_key(r) for r in ok}, key=lambda k: (k.split()[0] != "down",
+                                                                   k.split()[0] != "up", float(k.split()[1])))
+        groups.append(("UDP stream tests, lost", "%", [
+            (f"{DIR_ARROW[k.split()[0]]} {k}", per_bucket(
+                [(r["start"], test_loss(r)) for r in ok if stream_key(r) == k],
+                lambda v: statistics.mean(x[1] for x in v))) for k in loads]))
     tr = prober.traffic
     if len(tr) > 2:
         own = prober.probe_kbps
@@ -2324,7 +2568,7 @@ def trends(prober, tracker, link_samples=()):
         groups.append(("Mac clock", "ms", [("off from time.apple.com", per_bucket(
             list(prober.clock_checks), lambda v: statistics.mean(x[1] for x in v) * 1000))]))
     loss = ("Loss per destination", "TCP to the destinations", "UDP per destination", "Latency",
-            "Direction", "Real-time view", "UDP stream test")
+            "Direction", "Real-time view", "UDP stream tests")
     out = []
     for title, unit, rows in groups:
         rows = [(label, vals) for label, vals in rows if vals]
@@ -2632,9 +2876,15 @@ GROUPS = (
      "(~40 ms game streaming, ~80 ms video call) is as good as lost, and several in a row are a "
      "visible freeze. Measured on the STUN probes (else the other UDP probes, else ping): DNS "
      "servers add delays of their own. Rounds during a stream test are left out"),
+    ("Quiet vs load", "do the probes lose more, or answer slower, while the line carries a "
+     "stream (the stream tests) or this Mac's own traffic is high? More loss only under load = "
+     "the line or a queue can't carry it; the same loss either way = it's not about traffic. "
+     "+ms = slower than the quiet median (p50/p95); a lot = bufferbloat. Red = clearly more loss "
+     "than quiet"),
     ("Stream test", "the probes are too small to fill a queue; a stream does. Regularly a "
-     "public server sends this Mac UDP at a game stream's rate (GeForce Now: 15–75 Mbit/s) for a "
-     "few seconds. Loss here but not in the probes = the line can't carry that rate cleanly"),
+     "public server and this Mac exchange UDP at a call's or game stream's rate (GeForce Now: "
+     "15–75 Mbit/s): down, up or both, a few seconds each, quiet in between. Loss here but not "
+     "in the probes = the line can't carry that rate cleanly"),
     ("Direction", "a lost TCP reply is resent by the server, a lost request by macOS (after "
      "~1 s). Servers that resend sooner (Google: ~0.3 s) show which way packets get lost"),
     ("Protocol", "video calls and game streaming use UDP and don't resend lost packets. The "
@@ -2679,7 +2929,8 @@ def detail_groups(prober, tracker, cols, use_color):
             groups["Protocol"] += [(t, f"{name}: ICMP (ping)")] + [
                 (x, f"{name}: " + (f"TCP handshake" if x.port else "UDP DNS query"))
                 for x in prober.targets if not x.extra and x.addr == t.addr and (x.port or x.udp)]
-    groups["Stream test"] += stream_rows(prober, use_color, 8)
+    groups["Quiet vs load"] += load_rows(tracker, use_color)
+    groups["Stream test"] += stream_rows(prober, use_color, 6)
     stun = [t for t in prober.targets if t.udp and t.udp != DNS_PORT and not t.extra]
     if stun:
         groups["Protocol"] += [(t, f"{t.label or t.addr}: UDP STUN request") for t in stun]
@@ -2856,7 +3107,7 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
             timers = views[0][5] if views else []
             chart = lambda h: loss_over_time(
                 tracker.isp_loss, prober.send_t[0], prober.send_t[done - 1], prober.interval,
-                timers, cols, use_color, True, h)
+                timers, cols, use_color, True, h, list(prober.stream_windows))
             # taller bars if the screen has the room (up to 16 lines): small parts of a
             # stack only show once the bar is higher than one line
             out = chart(5)
@@ -3110,22 +3361,30 @@ def cmd_run(args):
         none = [f"{c[1]}:{c[2]}" for c, f in zip(cand, found) if not f]
         if none:
             su.note(f"no answer, skipped: {', '.join(none)}")
-    stream = None       # (servers, Mbit/s, index of the server that answered)
+    stream = None       # (servers, [(direction, Mbit/s)] to cycle through, server that answered)
     if args.stream:
-        su.step("UDP stream test (a server sends a game stream's rate): finding a free server")
-        mbps = rate_mbps(args.stream_rate)
+        su.step("UDP stream tests (load like a game stream or call, then quiet): finding a free server")
+        rates = [rate_mbps(x) for x in args.stream_rate.split(",") if x.strip()]
+        dirs = [x.strip() for x in args.stream_dirs.split(",") if x.strip()]
+        bad = [x for x in dirs if x not in STREAM_DIRS]
+        if bad:
+            sys.exit(f"--stream-dirs: unknown {', '.join(bad)} (down, up, both)")
         if not shutil.which("iperf3"):
             su.done("iperf3 not installed (brew install iperf3), skipped", "⚠")
         else:
             servers = stream_servers(args.stream_server)
-            r, k = stream_test(servers, min(mbps, 5), 2)
+            r, k = stream_test(servers, min(rates[0], 5), 2)
             if r["error"]:
                 su.done(f"no server answered ({r['error']}), skipped", "⚠")
             else:
-                stream = (servers, mbps, k)
-                mb = mbps * args.stream_secs / 8 * 3600 / args.stream_every
-                su.done(f"{r['server']} {r['addr']}: {mbps:g} Mbit/s for {args.stream_secs} s every "
-                        f"{args.stream_every // 60} min (~{mb:.0f} MB per hour)")
+                cycle = [(d, m) for m in rates for d in dirs]
+                stream = (servers, cycle, k)
+                # Mbit/s on the line, averaged over the cycle (both = twice the rate)
+                avg = statistics.mean(m * (2 if d == "both" else 1) for d, m in cycle)
+                gb = avg * min(1.0, args.stream_secs / args.stream_every) / 8 * 3600 / 1000
+                su.done(f"{r['server']} {r['addr']}: {args.stream_secs} s of "
+                        + ", ".join(f"{DIR_ARROW[d]}{m:g}" for d, m in cycle)
+                        + f" Mbit/s in turn, one every {args.stream_every} s (~{gb:.1f} GB per hour)")
     if args.extra:
         su.step("Extra probes for the Tests tab (big packets, priority markings, IPv6)")
         extra = extra_probes(targets, first_isp)
@@ -3217,22 +3476,25 @@ def cmd_run(args):
         threading.Thread(target=run_status, daemon=True).start()
 
     def run_streams():
-        # the first test after a minute (the probes' baseline first), then every
-        # --stream-every s, ±10% so the tests can't line up with a timer on the path
-        servers, mbps, k = stream
-        wait = 60
-        while not prober.stop.wait(wait):
-            prober.stream_now = time.time()
+        # a test every --stream-every s on a fixed grid, the loads in turn, quiet in between:
+        # a prime interval (23 s) can't line up with a timer on the path (30 s, 40 s, 2 min),
+        # so the load falls on every moment of their cycles alike
+        servers, cycle, k = stream
+        t0, i = time.time() + args.stream_every, 0
+        while not prober.stop.wait(max(0.0, t0 + i * args.stream_every - time.time())):
+            direction, mbps = cycle[i % len(cycle)]
+            prober.stream_now = now = time.time()
             with prober.lock:      # before the load starts: these rounds are marked
-                prober.stream_windows.append((prober.stream_now - 0.5,
-                                              prober.stream_now + args.stream_secs + 25))
-            r, k = stream_test(servers, mbps, args.stream_secs, k)
+                prober.stream_windows.append((now, now + args.stream_secs + 25,
+                                              f"{direction} {mbps:g} Mbit/s"))
+            r, k = stream_test(servers, mbps, args.stream_secs, k, direction)
             with prober.lock:      # the window as it really was
                 prober.stream_windows[-1] = stream_window(r)
             prober.stream.append(r)
             prober.stream_now = None
             save_stream(out_dir, r)
-            wait = args.stream_every * random.uniform(0.9, 1.1)
+            # the next free slot of the grid (a slow test skips one)
+            i = max(i + 1, math.ceil((time.time() - t0) / args.stream_every))
     if stream:
         threading.Thread(target=run_streams, daemon=True).start()
     tty = sys.stdout.isatty()
@@ -3746,7 +4008,8 @@ def _report(prober, tracker, link, iface, full, link_samples, counters_before, o
 
     # loss over time: only the timers that are statistically significant over the whole run
     first, last = prober.send_t[0], prober.send_t[done - 1]
-    timers = scan_views(tracker.loss_t, first, last, prober.interval, None, guesses=0)[0][5]
+    timers = scan_views(tracker.loss_t, first, last, prober.interval, None, guesses=0,
+                        windows=[w[:2] for w in prober.stream_windows])[0][5]
     info["timers"] = [{"period": c["period"], "phase": round(c["phase"], 3), "hits": c["hits"],
                        "cycles": c["cycles"]} for c in timers if significance(c) == 2]
     tracker.timers = [c for c in timers if significance(c) == 2]
@@ -3756,15 +4019,22 @@ def _report(prober, tracker, link, iface, full, link_samples, counters_before, o
                      for e in tracker.events)
     print("\n── Loss over time " + "─" * 44)
     for line in loss_over_time(tracker.isp_loss, first, last, prober.interval, timers, 80, False,
-                               False):
+                               False, windows=prober.stream_windows):
         print(line)
     if prober.stream:
         print("\n── UDP stream tests " + "─" * 42)
-        for line in stream_rows(prober, False):
+        rows = stream_rows(prober, False)
+        for line in rows if len(rows) <= 60 else rows[:20] + [f"  … {len(rows) - 40} more …"] + rows[-20:]:
             print(line)
         if tracker.stream_rounds:
             print(f"  ({tracker.stream_rounds} probe rounds during the tests are left out of the "
-                  "events, the loss over time and the timer search)")
+                  "events, the loss over time, the timer search, the trends and the real-time view)")
+    rows = load_rows(tracker, False)
+    if rows:
+        print("\n── Quiet vs load " + "─" * 45)
+        print("  loss of each probe group, and how much slower it answered than on the quiet line")
+        for line in rows:
+            print(line)
     comp = comparisons(prober, tracker)
     info["comparisons"] = comp
     if comp:
@@ -3832,6 +4102,8 @@ def write_summaries(prober, tracker, stats, info, link, setup, out_dir):
                "version": RUN_VERSION, "slept": prober.slept, "misread": len(prober.misread),
                "timers": info.get("timers"), "clock": prober.clock_checks,
                "stream": prober.stream,
+               "load": {k: {g: [v[0], v[1], v[3], v[4]] for g, v in st.items()}
+                        for k, st in tracker.load.items()},
                "realtime": {"targets": [t.name for t in tracker.rt_targets],
                             "rounds": sum(c[0] for c in tracker.rt.values()),
                             "lost": sum(c[1] for c in tracker.rt.values()),
@@ -3852,8 +4124,9 @@ def cmd_summarize(args):
         sys.exit("No summary.json found (runs made with this version of netdiag write one).")
     head = ("| start | min | setup | probe | first device | ISP first hop | internet ICMP "
             "| internet TCP: resent / lost | internet UDP | real-time: late or lost / freezes per h "
-            "| stream test: lost median / worst | loss starts | timers | tests |")
-    lines = [head, "|" + "---|" * 14]
+            "| stream test: lost median / worst | internet loss quiet / under load "
+            "| loss starts | timers | tests |")
+    lines = [head, "|" + "---|" * 15]
     for p in paths:
         s = json.load(open(p))
         live = [t for t in s["targets"] if not t["silent"] and not t.get("extra")]
@@ -3877,10 +4150,15 @@ def cmd_summarize(args):
             hours = rt["rounds"] / max(1, len(rt["targets"])) * s["interval"] / 3600
             freezes = sum(v for k, v in rt["gaps"].items() if int(k) * s["interval"] >= 0.1)
             realtime = f"{100 * rt['late80'] / rt['rounds']:.2f}% / {freezes / max(hours, 1e-9):.1f}"
-        ok = [r for r in s.get("stream") or [] if not r.get("error")]
-        stream = (f"{statistics.median(r['loss_pct'] for r in ok):.2f}% / "
-                  f"{max(r['loss_pct'] for r in ok):.2f}% ({len(ok)}× {ok[0]['rate_mbps']:g} Mbit/s)"
-                  if ok else "-")
+        ok = [test_loss(r) for r in s.get("stream") or [] if test_loss(r) is not None]
+        stream = (f"{statistics.median(ok):.2f}% / {max(ok):.2f}% ({len(ok)} tests)" if ok else "-")
+        # internet loss on the quiet line vs under the stream tests' load
+        load = s.get("load") or {}
+        share = lambda sts: (100 * sum(st.get("internet", [0, 0])[1] for st in sts)
+                             / max(1, sum(st.get("internet", [0, 0])[0] for st in sts)))
+        busy = [st for k, st in load.items() if k != "quiet" and not k.startswith("traffic")]
+        quiet_load = (f"{share([load['quiet']]):.2f}% / {share(busy):.2f}%"
+                      if "quiet" in load and busy else "-")
         timers = ", ".join(f"{c['period']} s ({100 * c['hits'] / c['cycles']:.0f}%)"
                            for c in s.get("timers") or []) or (
             f"{s['periodic']['period']} s" if s.get("periodic") else "-")
@@ -3902,7 +4180,7 @@ def cmd_summarize(args):
             f"| {time.strftime('%a %Y-%m-%d %H:%M', time.localtime(s['start']))} "
             f"| {(s['end'] - s['start']) / 60:.0f} | {s['setup']}/{s['link']} "
             f"| {s['interval'] * 1000:.0f} ms | {fmt(first)} | {fmt(isp)} | {med(dest_icmp)} "
-            f"| {tcp} | {med(dest_udp)} | {realtime} | {stream} | {(v['from'] + ' → ' + v['to']) if v else 'unclear'} "
+            f"| {tcp} | {med(dest_udp)} | {realtime} | {stream} | {quiet_load} | {(v['from'] + ' → ' + v['to']) if v else 'unclear'} "
             f"| {timers} | {tests} |")
     out = "\n".join(lines)
     print(out)
@@ -3983,14 +4261,17 @@ def binom_tail(n, k, p):
     return min(1.0, math.exp(first) * total)
 
 
-def period_scan(times, start, end, interval=0.05, max_period=300, masked=0.0):
+def period_scan(times, start, end, interval=0.05, max_period=300, masked=0.0, loaded=0.0, skip=None):
     """Candidate loss intervals, most convincing first.
 
     `times` are the send times of rounds with a loss. For each whole-second period, find
     the phase window that the most cycles have a loss in, and how unlikely that many hits
     would be with random loss (`p`). Phases come from the epoch, so they match the wall clock.
     `masked`: share of the time whose losses were taken out (already explained by another
-    interval), so the remaining ones happened in the rest of the time."""
+    interval), so the remaining ones happened in the rest of the time. `loaded`: share of the
+    time under a stream test's load, whose losses aren't in `times`: spread over every moment
+    of a cycle alike (the tests' own interval, `skip`, and its multiples are left out), so a
+    cycle counts for its quiet share."""
     dur = end - start
     bursts = []
     for t in sorted(times):        # a drop spanning a few rounds counts once
@@ -3999,8 +4280,10 @@ def period_scan(times, start, end, interval=0.05, max_period=300, masked=0.0):
     if len(bursts) < 4 or dur < 60:
         return []
     # intervals under 5 s need fine sampling to see where in the cycle a loss falls
-    periods = range(1 if interval <= 0.2 else 5, int(min(max_period, dur / 3)) + 1)
-    rate = len(bursts) / (dur * (1 - masked))
+    periods = [P for P in range(1 if interval <= 0.2 else 5, int(min(max_period, dur / 3)) + 1)
+               if not skip or P % skip]
+    quiet = dur * (1 - loaded)
+    rate = len(bursts) / (quiet * (1 - masked))
     found = []
     tests = 0
     for P in periods:
@@ -4031,7 +4314,7 @@ def period_scan(times, start, end, interval=0.05, max_period=300, masked=0.0):
             inside[k] -= 1
             if not inside[k]:
                 del inside[k]
-        cycles = math.ceil(dur / P)
+        cycles = math.ceil(quiet / P)
         hits = min(top[0], cycles)
         # binomial tail P(X >= hits): how likely is this many by chance?
         tail = binom_tail(cycles, hits, p_cycle)
@@ -4064,9 +4347,10 @@ def period_scan(times, start, end, interval=0.05, max_period=300, masked=0.0):
     return found
 
 
-def find_period(times, start, end, interval, max_period=300):
+def find_period(times, start, end, interval, max_period=300, windows=()):
     """Do the losses recur at the same point of a fixed cycle (a timer somewhere)?"""
-    found = period_scan(times, start, end, interval, max_period)
+    found = period_scan(times, start, end, interval, max_period,
+                        loaded=loaded_share(windows, start, end), skip=stream_grid(windows))
     best = found[0] if found else None
     if not best or significance(best) < 2:
         return None
@@ -4292,11 +4576,15 @@ def build_parser():
                         "Google's and Cloudflare's STUN servers)")
     r.add_argument("--no-stream", dest="stream", action="store_false",
                    help="don't run the UDP stream test (needs iperf3: brew install iperf3)")
-    r.add_argument("--stream-rate", default="30M",
-                   help="rate of the UDP stream test (default 30M = 30 Mbit/s, like GeForce Now)")
+    r.add_argument("--stream-rate", default="10M,30M",
+                   help="rates of the UDP stream tests, used in turn (default 10M,30M: a video "
+                        "call in HD, GeForce Now in 1080p)")
+    r.add_argument("--stream-dirs", default="down,up,both",
+                   help="directions used in turn: down (server → you), up, both (default all)")
     r.add_argument("--stream-secs", type=int, default=10, help="length of a stream test (default 10 s)")
-    r.add_argument("--stream-every", type=int, default=600,
-                   help="seconds between stream tests (default 600)")
+    r.add_argument("--stream-every", type=int, default=23,
+                   help="seconds from one stream test's start to the next (default 23: a prime, "
+                        "so the tests can't line up with a timer on the path)")
     r.add_argument("--stream-server", help="iperf3 server HOST[:PORT] for the stream test "
                    "(default: a list of public ones)")
     r.add_argument("--no-extra", dest="extra", action="store_false",
