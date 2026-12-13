@@ -41,11 +41,12 @@ clock), then seven views take over, switched with ← / → or `1`–`7` (tabs a
 is made to fit one screen (≈ 240 × 58); in a smaller window ↑/↓ scroll the page:
 
 **1 Live** — what's happening right now?
-- **Probes**: one row per station, with ping, TCP and UDP side by side (loss and median
-  latency; for TCP the loss counts "resent" too: a packet got lost, but TCP's resend got
-  through, as it does for real traffic), and a timeline with one column per second: a digit
-  is how many probes (all protocols) got lost in that second, else a bar for how much slower
-  than usual it answered (yellow █ = latency spike). A row flashes the moment a probe is lost.
+- **Probes**: one row per probe, ping, TCP and UDP in their own blocks (each is a test of
+  its own, and an ISP can treat them differently): its loss (for TCP also "resent": a packet
+  got lost, but TCP's resend got through, as it does for real traffic), latency and a
+  timeline with one column per second: a digit is how many probes got lost in that second,
+  else a bar for how much slower than usual it answered (yellow █ = latency spike). A row
+  flashes the moment a probe is lost.
 - **Events**: every loss / spike with time, duration and which stations were hit; losses at
   the moment of a regular timer say so ("30 s timer"). Scroll with ↑/↓, Home/End.
 

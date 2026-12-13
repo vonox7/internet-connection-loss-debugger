@@ -2956,7 +2956,21 @@ def topic_lines(prober, tracker, topics, cols, use_color, extra=None):
         else:
             out.append(color(title, "1", use_color))
         for text in texts:
-            out += [color(l, "1", use_color) for l in ("  → " + wrap(text, cols - 6, "    ")).split("\n")]
+            # in normal weight; a "nothing found" conclusion grey, so findings stand out
+            head, sep, tail = text.partition(" → no clear difference")
+            plain = ["  " + l for l in wrap("→ " + head, cols - 4, "  ").split("\n")]
+            if not sep:
+                out += plain
+                continue
+            # the grey conclusion continues on the last line, wrapped after it
+            rest = sep + tail
+            room = cols - 2 - len(plain[-1])
+            cut = rest.rfind(" ", 0, room) if len(rest) > room else len(rest)
+            cut = max(cut, 0)
+            out += plain[:-1] + [plain[-1] + color(rest[:cut], GREY, use_color)]
+            if rest[cut:].strip():
+                out += [color(l, GREY, use_color)
+                        for l in wrap("    " + rest[cut:].strip(), cols - 2, "    ").split("\n")]
         out += more
     return out
 
@@ -2989,75 +3003,50 @@ def cached_comparisons(prober, tracker):
     return c[1]
 
 
-def stations(prober):
-    """The main probes by station, in path order: [(name, address, {"ping"/"TCP"/"UDP": target})].
-    Ping, TCP and UDP to the same host share a station."""
-    out, by = [], {}
-    for t in prober.targets:
-        if t.extra:
-            continue
-        key = t.addr if t.rank == RANK_DEST else t.name
-        if key not in by:
-            name = (t.label or KNOWN_HOSTS.get(t.addr, t.addr)) if t.rank == RANK_DEST else t.name
-            by[key] = (name, t.addr, {})
-            out.append(by[key])
-        by[key][2]["TCP" if t.port else "UDP" if t.udp else "ping"] = t
-    return out
-
-
-def station_table(prober, tracker, title, cols, use_color):
-    """The Live probes: one row per station, ping / TCP / UDP side by side (loss and median
-    latency), and the last seconds as one timeline: the digit is the probes lost in that
-    second (all protocols), else a bar for how much slower ping answered than usual."""
+def probe_table(prober, tracker, title, cols, use_color):
+    """The Live probes: one row per probe (ping, TCP and UDP to the same host are separate
+    tests and can be treated differently): loss, TCP's resent, median and p95 latency, and
+    the last seconds, one column each: a digit = probes lost in that second (yellow if TCP
+    resent all of them), else a bar for how much slower than usual it answered."""
     done = tracker.done
-    rows = stations(prober)
-    protos = [p for p in ("ping", "TCP", "UDP") if any(p in r[2] for r in rows)]
-    nw = max(len(r[0]) for r in rows) + 2
-    aw = max(len(r[1]) for r in rows) + 2
-    cw = 16                                  # per protocol: loss and p50
-    left_w = nw + aw + cw * len(protos)
-    spark_w = max(10, cols - left_w - 4)
+    rows = [t for t in prober.targets if not t.extra]
+    def where(t):
+        return (f"{t.addr}:{t.port}" if t.port else f"{t.addr} udp/{t.udp}" if t.udp else t.addr)
+    def name(t):
+        return (t.label or KNOWN_HOSTS.get(t.addr, t.name)) if t.rank == RANK_DEST else t.name
+    proto = lambda t: "TCP" if t.port else "UDP" if t.udp else "ping"
+    nw = max(len(name(t)) for t in rows) + 2
+    aw = max(len(where(t)) for t in rows) + 2
+    left_w = nw + aw + 5 + 8 + 8 + 7 + 7
+    spark_w = max(10, cols - left_w - 3)
     per_col = max(1, round(1 / prober.interval))
     spark_end = done // per_col * per_col
     pcts = tracker._pcts[1]
-    lines = [headline(title + " · per protocol the loss (TCP: lost or resent) and the median in ms",
-                      cols, use_color),
-             color(f"{'':<{nw}}{'address':<{aw}}" + "".join(f"{p:>9}{'ms':>7}" for p in protos)
-                   + f"   last {spark_w}s: ", GREY, use_color)
+    lines = [headline(title, cols, use_color),
+             color(f"{'':<{nw}}{'address':<{aw}}{'':<5}{'loss':>8}{'resent':>8}{'p50':>7}{'p95':>7}"
+                   f"   last {spark_w}s: ", GREY, use_color)
              + color("digit", "1;31", use_color) + color(" = lost/s, ", GREY, use_color)
-             + color("yellow", WARN, use_color) + color(" = all resent by TCP, bar = ping slower "
-                                                        "than usual (", GREY, use_color)
+             + color("yellow", WARN, use_color) + color(" = TCP resent all, bar = slower than usual (",
+                                                        GREY, use_color)
              + color(f"█ +{SPIKE_MS} ms", WARN, use_color) + color(")", GREY, use_color)]
-    for name, addr, by in rows:
-        cells, flash = "", False
-        for p in protos:
-            t = by.get(p)
-            if not t:
-                cells += " " * cw
-                continue
-            flash |= time.time() - t.lost_at < 0.15
-            loss = 100 * (tracker.lost[t.name] + tracker.resent[t.name]) / done if done else 0
-            p50 = pcts.get(t.name, (None, None))[0]
-            ls = f"{loss:6.2f}%"
-            ls = color(ls, "1;31", use_color) if loss >= 0.5 else ls
-            cells += " " * (cw - 14) + ls + (f"{p50:7.1f}" if p50 is not None else "      -")
-        main = by.get("ping") or next(iter(by.values()))
-        ping, _ = spark_cells(main, spark_end, spark_w, per_col, pcts.get(main.name, (None,))[0])
-        spark = []
-        for c in range(spark_w):
-            a = spark_end - (spark_w - c) * per_col
-            vals = [v for t in by.values() for v in t.rtt[max(0, a):max(0, a + per_col)]]
-            lost = sum(1 for v in vals if is_lost(v))
-            if lost:
-                spark.append(color(str(lost) if lost < 10 else "#",
-                                   "1;31" if any(v is None for v in vals) else WARN, use_color))
-            else:
-                ch, code = ping[c]
-                spark.append(color(ch, code, use_color) if code else ch)
-        left = f"{name:<{nw}}" + color(f"{addr:<{aw}}", GREY, use_color)
-        if flash:       # the moment a probe is declared lost (redrawn 10×/s)
-            left = color(f"{name:<{nw}}{addr:<{aw}}", "1;97;41", use_color)
-        lines.append(left + cells + "   " + "".join(spark))
+    prev = None
+    for t in rows:
+        if prev is not None and proto(t) != prev:
+            lines.append("")            # a gap between the ping, TCP and UDP probes
+        prev = proto(t)
+        loss = 100 * tracker.lost[t.name] / done if done else 0
+        resent = f"{100 * tracker.resent[t.name] / done:7.2f}%" if t.port and done else " " * 8
+        p50, p95 = pcts.get(t.name, (None, None))
+        ls = f"{loss:7.2f}%"
+        ls = color(ls, "1;31", use_color) if loss >= 0.5 else ls
+        ping, lost = spark_cells(t, spark_end, spark_w, per_col, p50)
+        spark = "".join(color(c, code, use_color) if code else c
+                        for c, code in ((l if l[0] != " " else p) for p, l in zip(ping, lost)))
+        left = f"{name(t):<{nw}}" + color(f"{where(t):<{aw}}{proto(t):<5}", GREY, use_color)
+        if time.time() - t.lost_at < 0.15:   # the moment a probe is declared lost (redrawn 10×/s)
+            left = color(f"{name(t):<{nw}}{where(t):<{aw}}{proto(t):<5}", "1;97;41", use_color)
+        lines.append(left + ls + resent + (f"{p50:7.1f}" if p50 is not None else "      -")
+                     + (f"{p95:7.1f}" if p95 is not None else "      -") + "   " + spark)
     return lines
 
 
@@ -3108,7 +3097,7 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
 
     help_hint = "h = " + ("hide explanations" if tracker.show_help else "explanations")
     if tracker.view == V["Live"]:
-        lines += station_table(prober, tracker, "Probes", cols, use_color)
+        lines += probe_table(prober, tracker, "Probes", cols, use_color)
         # newest events at the bottom, as many as fit
         lines.append("")
         lines += events_view(tracker, prober.interval, cols, term_rows - 1 - len(lines), use_color)
