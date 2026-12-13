@@ -37,16 +37,17 @@ Privacy & Security → Local Network) to reach the router; the tool warns you if
 
 The tool runs full screen (like `top`; your terminal comes back as it was when it ends). A
 startup screen ticks off each preparation step (connection, route, TCP ports, UDP servers, stream test server, extra probes,
-clock), then six views take over, switched with ← / → or `1`–`6` (tabs at the top):
+clock), then seven views take over, switched with ← / → or `1`–`7` (tabs at the top). Each
+is made to fit one screen (≈ 240 × 58); in a smaller window ↑/↓ scroll the page:
 
 **1 Live** — what's happening right now?
-- **Probes**: per station its loss (for TCP also "resent": a packet got lost, but TCP's
-  resend got through, as it does for real traffic), latency and a timeline with one column
-  per second: the bar shows how much slower than usual it answered (yellow █ = latency
-  spike), the digit below how many probes got lost in that second. A row flashes the moment
-  a probe is lost.
+- **Probes**: one row per station, with ping, TCP and UDP side by side (loss and median
+  latency; for TCP the loss counts "resent" too: a packet got lost, but TCP's resend got
+  through, as it does for real traffic), and a timeline with one column per second: a digit
+  is how many probes (all protocols) got lost in that second, else a bar for how much slower
+  than usual it answered (yellow █ = latency spike). A row flashes the moment a probe is lost.
 - **Events**: every loss / spike with time, duration and which stations were hit; losses at
-  the moment of a regular timer say so ("30 s timer"). Scroll with ↑/↓, PgUp/PgDn, Home/End.
+  the moment of a regular timer say so ("30 s timer"). Scroll with ↑/↓, Home/End.
 
 **2 Timeline** — when does it happen?
 - **Loss over time**: per protocol a chart with one column per 10 minutes (coarser on long
@@ -60,15 +61,8 @@ clock), then six views take over, switched with ← / → or `1`–`6` (tabs at 
   fast the moment drifts, and how likely that pattern is pure luck. A device that runs a
   periodic job and briefly stops forwarding shows up here. Press `h` for an explanation.
 
-**3 Tests** — what kind of loss is it? Each with an explanation, a statistical verdict and
-its probes next to the normal ones they're compared with:
-- *real-time*: what a call or game stream would see: lost, or later than its buffer (40 ms game
-  streaming, 80 ms video call), and gaps of several such packets in a row (a visible freeze),
-  by length and per hour;
-- *quiet vs load*: each probe group's loss and added latency on the quiet line, under each kind
-  of stream test, and by your Mac's own measured traffic (more loss or latency only under load:
-  the line or a queue can't carry it; bufferbloat);
-- *stream test*: per rate and direction the stream's own loss, worst 100 ms, glitches and jitter;
+**3 Tests** — what kind of loss is it? Per test its statistical verdict, with the numbers
+(press `h` for what each test checks):
 - *direction*: a server that resends a lost reply sooner than macOS resends a lost request
   (Google: ~0.3 s vs ~1 s) shows whether packets get lost on the way to you or from you;
 - *protocol*: ping, TCP handshake and UDP request to the same destination. Different loss
@@ -79,17 +73,27 @@ its probes next to the normal ones they're compared with:
 - *IPv4 vs IPv6*: a different path through the ISP (no carrier-grade NAT);
 - *your own traffic*: was the line quiet when packets got lost?
 
-**4 Trends / 5 Test trends** — what changed over the run, and what didn't? (Made for the
+**4 Load** — what do calls and games see, and does traffic make it worse?
+- *real-time*: what a call or game stream would see: lost, or later than its buffer (40 ms game
+  streaming, 80 ms video call), and gaps of several such packets in a row (a visible freeze),
+  by length and per hour;
+- *quiet vs load*: each probe group's loss and added latency on the quiet line, under each kind
+  of stream test, and by your Mac's own measured traffic (more loss or latency only under load:
+  the line or a queue can't carry it; bufferbloat);
+- *stream test*: per rate and direction the stream's own loss, worst 100 ms, glitches and
+  jitter, and the latest tests (as many as fit).
+
+**5 Trends / 6 Test trends** — what changed over the run, and what didn't? (Made for the
 morning after a night run.) One chart per topic, in the style of the loss-over-time chart,
 with its series as grouped bars (e.g. small and big packets side by side per time slot),
 and per series the first and the last hour, the lowest and the highest hour, and whether
-start and end differ (with a statistical test for the loss rates). *Trends*: loss per
+start and end differ (with a statistical test for the loss rates). ↑/↓ highlight one line. *Trends*: loss per
 destination, TCP resent / lost, UDP per destination, real-time view, stream test, latency,
 direction. *Test trends*: packet size, priority
 marking, IPv4 vs IPv6, your own traffic, Wi-Fi signal, route changes, measurement quality.
 The report has the same section.
 
-**6 Raw** — can the measurement be trusted? TTL (a change = a new route) and marking of the
+**7 Raw** — can the measurement be trusted? TTL (a change = a new route) and marking of the
 replies per station, this Mac's traffic and interface errors, the tool's own delays, and how
 far the Mac's clock is off (checked against time.apple.com at the start and the end; the
 timer moments are measured on it).

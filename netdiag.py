@@ -1450,8 +1450,9 @@ class EventTracker:
         self.periodic, self._period_at = None, 0
         self.scroll, self.seen, self.page = 0, 0, 1    # dashboard: events list position
         self.show_help = False      # dashboard: the explanation of the interval table (h key)
-        self.view = 0               # dashboard: index into VIEWS (1-6, ←/→, Tab)
+        self.view = 0               # dashboard: index into VIEWS (1-7, ←/→, Tab)
         self.trend_sel = None       # dashboard: highlighted line in a trend tab (↑/↓)
+        self.view_scroll = 0        # dashboard: lines scrolled down on a page taller than the screen
         self.out_dir = ""
 
     def update(self, progress=None):
@@ -2644,10 +2645,12 @@ def trend_lines(prober, tracker, cols, use_color, link_samples=(), part=None, se
     highest hour, and whether start and end differ. Two groups side by side if they fit.
     `part`: only the "loss", "tests" or "raw" groups. `sel`: the line to highlight (counted
     over all lines shown, in order): drawn on top in its color, the other lines grey.
-    `rows_free`: the screen lines available; all charts get the same height that fills them.
-    Returns the lines; the number of lines shown is in trend_lines.count."""
+    `rows_free`: the screen lines available; all charts get the same height that fills them,
+    and if they don't fit even at a small height, they're split into pages: the one with the
+    highlighted line is shown. Returns the lines; the number of lines (all pages) is in
+    trend_lines.count, the page shown and the number of pages in trend_lines.pages."""
     groups = [g[:3] for g in trends(prober, tracker, link_samples) if part in (None, g[3])]
-    trend_lines.count = 0
+    trend_lines.count, trend_lines.pages = 0, (0, 1)
     if not groups:
         return []
     keys = sorted({b for _, _, rows in groups for _, vals in rows for b in vals})
@@ -2675,13 +2678,39 @@ def trend_lines(prober, tracker, cols, use_color, link_samples=(), part=None, se
     # charts: title, time axis, legend header and its longest legend, and 2 blank lines
     # before the next row
     fixed_height = None
+    before = total = 0
     if rows_free:
         per_row = 2 if bw < cols - 1 else 1
-        pairs = [groups[i:i + per_row] for i in range(0, len(groups), per_row)]
-        other = sum(3 + max(len(g[2]) for g in pair) for pair in pairs) + 2 * (len(pairs) - 1)
-        fixed_height = max(4, (rows_free - other) // len(pairs))
+
+        def layout(gs):
+            """(rows of charts, lines besides the charts' plots) for these groups."""
+            pairs = [gs[i:i + per_row] for i in range(0, len(gs), per_row)]
+            return len(pairs), sum(3 + max(len(g[2]) for g in pair) for pair in pairs) + 2 * (len(pairs) - 1)
+
+        # pages: as many groups as fit with charts at least 5 lines high
+        pages, cur = [], []
+        for g in groups:
+            n, other = layout(cur + [g])
+            if cur and len(cur) % per_row == 0 and other + 5 * n > rows_free:
+                pages.append(cur)
+                cur = []
+            cur.append(g)
+        pages.append(cur)
+        # the page with the highlighted line (lines are counted over all pages, in order)
+        page, before = 0, 0
+        if sel is not None:
+            for page, pg in enumerate(pages):
+                lines_here = sum(len(g[2]) for g in pg)
+                if sel < before + lines_here:
+                    break
+                before += lines_here
+        total = sum(len(g[2]) for g in groups)
+        groups = pages[page]
+        trend_lines.pages = (page, len(pages))
+        n, other = layout(groups)
+        fixed_height = max(4, (rows_free - other) // n)
     blocks = []
-    seen = 0           # lines before this group, for `sel`
+    seen = before if rows_free else 0     # lines before this group, for `sel`
     for title, unit, rows in groups:
         n = len(rows)
         fmt = lambda v: ("-" if v is None else f"{v:.2f}" if unit == "%" else
@@ -2764,7 +2793,7 @@ def trend_lines(prober, tracker, cols, use_color, link_samples=(), part=None, se
                                                     GREY, use_color)
         blocks.append([head] + chart + table)
 
-    trend_lines.count = seen
+    trend_lines.count = total if rows_free else seen
     out = []
     if bw < cols - 1:          # two per row
         for a, b in itertools.zip_longest(blocks[0::2], blocks[1::2], fillvalue=[]):
@@ -2813,7 +2842,7 @@ def events_view(tracker, interval, cols, space, use_color):
     head = headline(title, cols, use_color)
     if total > len(shown):
         older, newer = end - len(shown), tracker.scroll
-        hint = (f" ▲ {older} older · ▼ {newer} newer   ↑/↓ scroll · PgUp/PgDn page · "
+        hint = (f" ▲ {older} older · ▼ {newer} newer   ↑/↓ scroll · "
                 "Home/End oldest/newest" + ("" if newer else " · following newest") + " ")
         line = f"── {title} "
         line += "─" * max(1, cols - 1 - len(line) - len(hint) - 2)
@@ -2828,10 +2857,11 @@ def events_view(tracker, interval, cols, space, use_color):
 def read_keys(tracker, stop):
     """Arrow / page keys scroll the events list (terminal in cbreak mode; Ctrl+C still works)."""
     fd = sys.stdin.fileno()
-    keys = {b"\x1b[A": 1, b"k": 1, b"\x1b[B": -1, b"j": -1, b"\x1b[5~": "pg", b"\x1b[6~": "-pg",
+    keys = {b"\x1b[A": 1, b"k": 1, b"\x1b[B": -1, b"j": -1,
             b"\x1b[H": "home", b"\x1b[1~": "home", b"g": "home",
             b"\x1b[F": "end", b"\x1b[4~": "end", b"G": "end", b"h": "help", b"?": "help",
-            b"1": "v0", b"2": "v1", b"3": "v2", b"4": "v3", b"5": "v4", b"6": "v5", b"\t": "tab",
+            b"1": "v0", b"2": "v1", b"3": "v2", b"4": "v3", b"5": "v4", b"6": "v5", b"7": "v6",
+            b"\t": "tab",
             b"\x1b[C": "tab", b"\x1b[D": "back", b"\x1b": "esc", b"q": "quit", b"Q": "quit"}
     while not stop.is_set():
         if not select.select([fd], [], [], 0.2)[0]:
@@ -2840,26 +2870,25 @@ def read_keys(tracker, stop):
         if k == "quit" or k == "esc" and tracker.trend_sel is None and getattr(tracker, "viewer", False):
             tracker.quit = True        # leaves a viewer (a live run stops with Ctrl+C)
             continue
-        if tracker.view in (3, 4) and k in (1, -1, "esc"):
+        if tracker.view in (V["Trends"], V["Test trends"]) and k in (1, -1, "esc"):
             # the trend tabs: ↑/↓ walk through the lines (highlighting one), Esc: none
             n = max(1, getattr(tracker, "trend_count", 1))
             sel = tracker.trend_sel
             tracker.trend_sel = (None if k == "esc" else (0 if k == -1 else n - 1) if sel is None
                                  else (sel - k) % n)
             continue
-        if k == "pg":
-            k = tracker.page
-        elif k == "-pg":
-            k = -tracker.page
+        if tracker.view not in (V["Live"], V["Trends"], V["Test trends"]) and k in (1, -1):
+            tracker.view_scroll = max(0, tracker.view_scroll - k)   # a page taller than the screen
+            continue
         if k == "help":
             tracker.show_help = not tracker.show_help
-        elif k in ("v0", "v1", "v2", "v3", "v4", "v5"):
+        elif k in ("v0", "v1", "v2", "v3", "v4", "v5", "v6"):
             tracker.view = int(k[1])
-            tracker.trend_sel = None
+            tracker.trend_sel, tracker.view_scroll = None, 0
         elif k == "tab":
-            tracker.view, tracker.trend_sel = (tracker.view + 1) % len(VIEWS), None
+            tracker.view, tracker.trend_sel, tracker.view_scroll = (tracker.view + 1) % len(VIEWS), None, 0
         elif k == "back":
-            tracker.view, tracker.trend_sel = (tracker.view - 1) % len(VIEWS), None
+            tracker.view, tracker.trend_sel, tracker.view_scroll = (tracker.view - 1) % len(VIEWS), None, 0
         elif k == "home":
             tracker.scroll = len(tracker.events)
         elif k == "end":
@@ -2869,7 +2898,8 @@ def read_keys(tracker, stop):
 
 
 # what each view answers: now · when · what kind of loss · can the measurement be trusted
-VIEWS = ("Live", "Timeline", "Tests", "Trends", "Test trends", "Raw")
+VIEWS = ("Live", "Timeline", "Tests", "Load", "Trends", "Test trends", "Raw")
+V = {name: i for i, name in enumerate(VIEWS)}
 
 GROUPS = (
     ("Real-time", "a call or game stream can't wait for a late packet: later than its buffer "
@@ -2902,6 +2932,55 @@ GROUPS = (
 )
 
 
+# the topics of the Tests tab; Real-time, Quiet vs load and Stream test are on the Load tab
+TEST_TOPICS = ("Direction", "Protocol", "Packet size", "Priority marking", "IPv4 vs IPv6",
+               "Your own traffic")
+
+
+def topic_lines(prober, tracker, topics, cols, use_color, extra=None):
+    """Per topic: its title (with the explanation if h is on) and the verdicts, wrapped.
+    `extra`: {topic: lines shown under its verdicts}."""
+    why = dict(GROUPS)
+    verdicts = cached_comparisons(prober, tracker)
+    out = []
+    for title in topics:
+        texts = [text for topic, text in verdicts if topic == title]
+        more = (extra or {}).get(title, [])
+        if not texts and not more:
+            continue
+        out.append("")
+        if tracker.show_help and title in why:
+            head = wrap(f"{title} · {why[title]}", cols - 2, "  ").split("\n")
+            out.append(color(title, "1", use_color) + color(head[0][len(title):], HELP, use_color))
+            out += [color(l, HELP, use_color) for l in head[1:]]
+        else:
+            out.append(color(title, "1", use_color))
+        for text in texts:
+            out += [color(l, "1", use_color) for l in ("  → " + wrap(text, cols - 6, "    ")).split("\n")]
+        out += more
+    return out
+
+
+def load_page(prober, tracker, cols, free, use_color):
+    """The Load tab: the real-time view, quiet vs load and the stream tests, as many of the
+    latest tests as fit in `free` lines."""
+    table = load_rows(tracker, use_color)
+    out = topic_lines(prober, tracker, ("Real-time", "Quiet vs load"), cols, use_color,
+                      {"Quiet vs load": table})
+    if not prober.stream and not prober.stream_now:
+        out += ["", color("Stream test", "1", use_color),
+                color("  off: no iperf3 (brew install iperf3), no server answered, or --no-stream",
+                      GREY, use_color)]
+        return out
+    head = topic_lines(prober, tracker, ("Stream test",), cols, use_color)
+    room = free - len(out) - len(head) - 2
+    rows = stream_rows(prober, use_color)
+    if rows and room > 0:
+        shown = rows[-room:]
+        head += [color(f"  latest {len(shown)} of {len(rows)} tests:", GREY, use_color)] + shown
+    return out + head
+
+
 def cached_comparisons(prober, tracker):
     """comparisons(), redone at most every 10 s."""
     c = getattr(tracker, "_comp", None)
@@ -2910,123 +2989,75 @@ def cached_comparisons(prober, tracker):
     return c[1]
 
 
-def detail_groups(prober, tracker, cols, use_color):
-    """The extra probes for the Details view, grouped by question, each next to the normal
-    probe it's compared with, with an explanation and the current verdict."""
-    by = {t.name: t for t in prober.targets}
-    main = [t for t in prober.targets if not t.extra and is_icmp(t)]
-    verdicts = cached_comparisons(prober, tracker)
-    groups = {title: [] for title, _ in GROUPS}
+def stations(prober):
+    """The main probes by station, in path order: [(name, address, {"ping"/"TCP"/"UDP": target})].
+    Ping, TCP and UDP to the same host share a station."""
+    out, by = [], {}
     for t in prober.targets:
-        if t.port and not t.extra:
-            # the same snapshot as the verdict above it
-            fast = any(topic == "Direction" and text.startswith(t.name + ":") for topic, text in verdicts)
-            groups["Direction"].append((t, f"{KNOWN_HOSTS.get(t.addr, t.addr)}: " + (
-                "resends quickly, direction known" if fast else "resends after ~1 s, like macOS")))
-    for t in main:
-        if t.rank == RANK_DEST and any(x.udp and x.addr == t.addr for x in prober.targets):
-            name = KNOWN_HOSTS.get(t.addr, t.addr)
-            groups["Protocol"] += [(t, f"{name}: ICMP (ping)")] + [
-                (x, f"{name}: " + (f"TCP handshake" if x.port else "UDP DNS query"))
-                for x in prober.targets if not x.extra and x.addr == t.addr and (x.port or x.udp)]
-    groups["Quiet vs load"] += load_rows(tracker, use_color)
-    groups["Stream test"] += stream_rows(prober, use_color, 6)
-    stun = [t for t in prober.targets if t.udp and t.udp != DNS_PORT and not t.extra]
-    if stun:
-        groups["Protocol"] += [(t, f"{t.label or t.addr}: UDP STUN request") for t in stun]
-    for t in main:
-        if f"{t.name}·1400B" in by:
-            groups["Packet size"] += [(t, "small: 53 bytes"), by[f"{t.name}·1400B"]]
-        marks = [by[f"{t.name}·{m}"] for m, _, _ in MARKINGS if f"{t.name}·{m}" in by]
-        if marks:
-            groups["Priority marking"] += [(t, "unmarked")] + marks
-    hop = next((t for t in main if RANK_HOP <= t.rank < RANK_DEST), None)
-    v6 = {hop.name: "v6-isp"} if hop else {}
-    v6.update({"1.1.1.1": "v6-cloudflare", "8.8.8.8": "v6-google"})
-    for name, other in v6.items():
-        if name in by and other in by:
-            groups["IPv4 vs IPv6"] += [(by[name], f"IPv4: {by[name].label or KNOWN_HOSTS.get(by[name].addr, name)}"),
-                                       by[other]]
-    out = []
-    for title, why in GROUPS:
-        if not groups[title] and not any(topic == title for topic, _ in verdicts):
+        if t.extra:
             continue
-        head = wrap(f"{title} · {why}", cols - 2, "  ").split("\n")
-        out += ["", color(title, "1", use_color) + color(head[0][len(title):], HELP, use_color)]
-        out += [color(l, HELP, use_color) for l in head[1:]]
-        for topic, text in verdicts:
-            if topic == title:
-                out += [color(l, "1", use_color) for l in
-                        ("  → " + wrap(text, cols - 6, "    ")).split("\n")]
-        out += groups[title]
+        key = t.addr if t.rank == RANK_DEST else t.name
+        if key not in by:
+            name = (t.label or KNOWN_HOSTS.get(t.addr, t.addr)) if t.rank == RANK_DEST else t.name
+            by[key] = (name, t.addr, {})
+            out.append(by[key])
+        by[key][2]["TCP" if t.port else "UDP" if t.udp else "ping"] = t
     return out
 
 
-def probe_table(prober, tracker, entries, title, cols, use_color, compact=False):
-    """Per target: loss, latency and the per-second timeline (two rows each). An entry is a
-    Target, (Target, label for its second row), or a line of text (a group heading).
-    Compact: one row each, with the label in front and only the losses in the timeline."""
+def station_table(prober, tracker, title, cols, use_color):
+    """The Live probes: one row per station, ping / TCP / UDP side by side (loss and median
+    latency), and the last seconds as one timeline: the digit is the probes lost in that
+    second (all protocols), else a bar for how much slower ping answered than usual."""
     done = tracker.done
-    rows = [e if isinstance(e, (tuple, str)) else (e, None) for e in entries]
-    targets = [e[0] for e in rows if not isinstance(e, str)]
-    label = lambda t: f"{t.addr}:{t.port}" if t.port else f"{t.addr} udp/{t.udp}" if t.udp else t.addr
-    name_of = lambda t, l2: l2 or t.label or (KNOWN_HOSTS.get(t.addr, t.name) if t.rank == RANK_DEST
-                                             else t.name)
-    aw = max(len(label(t)) for t in targets) + 2
-    nw = max(len(name_of(*e)) for e in rows if not isinstance(e, str)) + 2 if compact else 0
-    left_w = nw + aw + 37                # (name,) address, loss / resent / last / p50 / p95
+    rows = stations(prober)
+    protos = [p for p in ("ping", "TCP", "UDP") if any(p in r[2] for r in rows)]
+    nw = max(len(r[0]) for r in rows) + 2
+    aw = max(len(r[1]) for r in rows) + 2
+    cw = 16                                  # per protocol: loss and p50
+    left_w = nw + aw + cw * len(protos)
     spark_w = max(10, cols - left_w - 4)
-    per_col = max(1, round(1 / prober.interval))     # one column = one second
-    spark_end = done // per_col * per_col   # only complete seconds: shifts once per second
-    if compact:
-        lines = [headline(title, cols, use_color),
-                 f"{'':<{nw}}{'address':<{aw}}{'loss':>8}{'resent':>8}{'last':>7}{'p50':>7}"
-                 f"{'p95':>7}   last {spark_w}s · " + color("digit", "1;31", use_color)
-                 + " = lost/s, " + color("yellow", WARN, use_color) + " = all resent by TCP"]
-    else:
-        lines = [headline(title, cols, use_color),
-             f"{'address':<{aw}}{'loss':>8}{'resent':>8}{'last':>7}{'p50':>7}"
-             f"{'p95':>7}   last {spark_w}s · bar = ping above p50 (+5/10 ms, "
-             + color(f"█ spike +{SPIKE_MS}", WARN, use_color) + ") · "
-             + color("digit", "1;31", use_color) + " = lost/s, " + color("yellow", WARN, use_color)
-             + " = all resent by TCP"]
+    per_col = max(1, round(1 / prober.interval))
+    spark_end = done // per_col * per_col
     pcts = tracker._pcts[1]
-    for entry in rows:
-        if isinstance(entry, str):
-            lines.append(entry)
-            continue
-        t, label2 = entry
-        lost = tracker.lost[t.name]
-        last = next((t.rtt[i] for i in range(done - 1, max(-1, done - 200), -1)
-                     if isinstance(t.rtt[i], float)), None)
-        p50, p95 = pcts.get(t.name, (None, None))
-        f = lambda v: f"{v:7.1f}" if v is not None else "      -"
-        loss = 100 * lost / done if done else 0
-        ls = f"{loss:7.2f}%"
-        # TCP: answered only after a resend (a packet was lost, TCP recovered it)
-        rs = f"{100 * tracker.resent[t.name] / done if done else 0:7.2f}%" if t.port else " " * 8
-        rest = f"{f(last)}{f(p50)}{f(p95)}"
-        # compact: what the probe tests first (it matters), how it's measured (address) in grey
-        left = (f"{name_of(t, label2):<{nw}}" + color(f"{label(t):<{aw}}", GREY, use_color) if compact
-                else f"{label(t):<{aw}}")
-        if time.time() - t.lost_at < 0.15:
-            # flash the row the moment a probe is declared lost (redrawn 10×/s)
-            left = color(left + ls + rs + rest, "1;97;41", use_color)
-        else:
-            left += (color(ls, "1;31", use_color) if loss >= 0.5 else ls) + rs + rest
-        ping, lossc = spark_cells(t, spark_end, spark_w, per_col, p50)
-        paint = lambda cells: "".join(color(ch, c, use_color) if c else ch for ch, c in cells)
-        if compact:      # one row: the losses, a faint dot for seconds without
-            lines.append(f"{left}   " + "".join(
-                color(ch, c, use_color) if c else color("·" if p[0] != " " else " ", GREY, use_color)
-                for (ch, c), p in zip(lossc, ping)))
-            continue
-        lines.append(f"{left}   {paint(ping)}")
-        # loss row right under its ping row; stays empty while nothing is lost
-        name = name_of(t, label2)
-        name = f"{name[:left_w - 8]:<{left_w - 6}}"     # up to the "lost/s" label
-        lines.append(color(name, GREY, use_color)
-                     + color("lost/s", GREY, use_color) + "   " + paint(lossc))
+    lines = [headline(title + " · per protocol the loss (TCP: lost or resent) and the median in ms",
+                      cols, use_color),
+             color(f"{'':<{nw}}{'address':<{aw}}" + "".join(f"{p:>9}{'ms':>7}" for p in protos)
+                   + f"   last {spark_w}s: ", GREY, use_color)
+             + color("digit", "1;31", use_color) + color(" = lost/s, ", GREY, use_color)
+             + color("yellow", WARN, use_color) + color(" = all resent by TCP, bar = ping slower "
+                                                        "than usual (", GREY, use_color)
+             + color(f"█ +{SPIKE_MS} ms", WARN, use_color) + color(")", GREY, use_color)]
+    for name, addr, by in rows:
+        cells, flash = "", False
+        for p in protos:
+            t = by.get(p)
+            if not t:
+                cells += " " * cw
+                continue
+            flash |= time.time() - t.lost_at < 0.15
+            loss = 100 * (tracker.lost[t.name] + tracker.resent[t.name]) / done if done else 0
+            p50 = pcts.get(t.name, (None, None))[0]
+            ls = f"{loss:6.2f}%"
+            ls = color(ls, "1;31", use_color) if loss >= 0.5 else ls
+            cells += " " * (cw - 14) + ls + (f"{p50:7.1f}" if p50 is not None else "      -")
+        main = by.get("ping") or next(iter(by.values()))
+        ping, _ = spark_cells(main, spark_end, spark_w, per_col, pcts.get(main.name, (None,))[0])
+        spark = []
+        for c in range(spark_w):
+            a = spark_end - (spark_w - c) * per_col
+            vals = [v for t in by.values() for v in t.rtt[max(0, a):max(0, a + per_col)]]
+            lost = sum(1 for v in vals if is_lost(v))
+            if lost:
+                spark.append(color(str(lost) if lost < 10 else "#",
+                                   "1;31" if any(v is None for v in vals) else WARN, use_color))
+            else:
+                ch, code = ping[c]
+                spark.append(color(ch, code, use_color) if code else ch)
+        left = f"{name:<{nw}}" + color(f"{addr:<{aw}}", GREY, use_color)
+        if flash:       # the moment a probe is declared lost (redrawn 10×/s)
+            left = color(f"{name:<{nw}}{addr:<{aw}}", "1;97;41", use_color)
+        lines.append(left + cells + "   " + "".join(spark))
     return lines
 
 
@@ -3075,13 +3106,13 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
     # the interval scan keeps running in the background whatever view is shown
     blocks = interval_blocks(prober, tracker, use_color)
 
-    if tracker.view == 0:
-        lines += probe_table(prober, tracker, [t for t in targets if not t.extra], "Probes", cols,
-                             use_color)
+    help_hint = "h = " + ("hide explanations" if tracker.show_help else "explanations")
+    if tracker.view == V["Live"]:
+        lines += station_table(prober, tracker, "Probes", cols, use_color)
         # newest events at the bottom, as many as fit
         lines.append("")
         lines += events_view(tracker, prober.interval, cols, term_rows - 1 - len(lines), use_color)
-    elif tracker.view == 1:
+    elif tracker.view == V["Timeline"]:
         if getattr(tracker, "_intervals_busy", None):
             status = "recalculating…"
         else:
@@ -3120,22 +3151,29 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
         if cache:
             lines += cache[3] + [""]
         lines += tail
-    elif tracker.view == 2:
-        lines += probe_table(prober, tracker, detail_groups(prober, tracker, cols, use_color),
-                             "Tests: what kind of loss is it? Each extra probe is next to the "
-                             "normal one it's compared with" + ("" if any(t.extra for t in targets)
-                                                                else " (none: --no-extra)"),
-                             cols, use_color, compact=True)
-    elif tracker.view in (3, 4):
-        part = "loss" if tracker.view == 3 else "tests"
+    elif tracker.view == V["Tests"]:
+        lines.append(headline("Tests: what kind of loss is it?" + ("" if any(t.extra for t in targets)
+                                                                    else " (extra probes off: --no-extra)")
+                              + f" · {help_hint}", cols, use_color))
+        lines += topic_lines(prober, tracker, TEST_TOPICS, cols, use_color)
+    elif tracker.view == V["Load"]:
+        lines.append(headline(f"Load: what do calls and games see, and does traffic make it worse? · "
+                              f"{help_hint}", cols, use_color))
+        lines += load_page(prober, tracker, cols, term_rows - len(lines), use_color)
+    elif tracker.view in (V["Trends"], V["Test trends"]):
+        part = "loss" if tracker.view == V["Trends"] else "tests"
         cache = getattr(tracker, "_trends", None)
         free = term_rows - len(lines) - 1      # below the headline: the charts fill it
-        if not cache or time.time() - cache[0] >= 10 or cache[1:4] != ((cols, free), part, tracker.trend_sel):
-            cache = tracker._trends = (time.time(), (cols, free), part, tracker.trend_sel, trend_lines(
-                prober, tracker, cols, use_color, wifi_now, part, tracker.trend_sel, free))
+        state = ((cols, free), part, tracker.trend_sel)
+        if not cache or time.time() - cache[0] >= 10 or cache[1:4] != state:
+            out = trend_lines(prober, tracker, cols, use_color, wifi_now, part, tracker.trend_sel, free)
+            cache = tracker._trends = (time.time(), *state, out, trend_lines.pages)
             tracker.trend_count = getattr(trend_lines, "count", 0)
         hint = ("↑/↓ highlight a line · Esc: all" if tracker.trend_sel is not None
                 else "↑/↓ highlight a line")
+        pg, pages = cache[5]
+        if pages > 1:
+            hint += f" · charts {pg + 1}/{pages} (↑/↓ moves on to the next)"
         lines.append(headline(("Trends: what changed over the run, and what didn't" if part == "loss"
                                else "Test trends: how the tests changed over the run") + f" · {hint}",
                               cols, use_color))
@@ -3145,15 +3183,26 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
         lines.append(headline("Routes and markings of the replies", cols, use_color))
         if "Routes" in verdicts:
             lines.append(color("  → " + verdicts["Routes"], "1", use_color))
+        # several targets per line: name, reply TTL (and its changes), reply markings
+        cells = []
         for t in targets:
             if not is_icmp(t):
                 continue
-            tos = ", ".join(f"0x{k:02x} {100 * v / max(1, sum(t.reply_tos.values())):.0f}%"
-                            for k, v in t.reply_tos.most_common(2))
-            change = (f"changed {len(t.ttl_changes)}×, last {clock(t.ttl_changes[-1][0])}"
-                      if t.ttl_changes else "unchanged")
-            lines.append(f"  {t.name:<22} TTL {t.ttl if t.ttl is not None else '-':>3} {change:<34}"
-                         f"reply marking {tos or '-'}")
+            tos = " ".join(f"0x{k:02x}" + (f" {100 * v / max(1, sum(t.reply_tos.values())):.0f}%"
+                                           if len(t.reply_tos) > 1 else "")
+                           for k, v in t.reply_tos.most_common(2))
+            change = (f" {len(t.ttl_changes)}× changed, last {clock(t.ttl_changes[-1][0], 0)[:5]}"
+                      if t.ttl_changes else "")
+            cells.append((f"{t.name:<16}TTL {t.ttl if t.ttl is not None else '-':>3}", change,
+                          f" · {tos or '-'}"))
+        cw = max(len(a) + len(b) + len(c) for a, b, c in cells) + 3 if cells else 1
+        per = max(1, (cols - 3) // cw)
+        lines.append(color("  name            reply TTL (a change = a new route) · reply marking (TOS)",
+                           GREY, use_color))
+        for i in range(0, len(cells), per):
+            lines.append("  " + "".join(
+                (a + (color(b, WARN, use_color) if b else "") + color(c, GREY, use_color)
+                 + " " * (cw - len(a) - len(b) - len(c))) for a, b, c in cells[i:i + per]).rstrip())
         lines += ["", headline("This Mac", cols, use_color)]
         tr = prober.traffic
         if len(tr) > 2:
@@ -3181,8 +3230,18 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
                                                                    part="raw"))
         if cache[2]:
             lines += [""] + cache[2]
-    # exactly the screen: one line less would leave the old frame's last line, one more scrolls
-    lines = lines[:term_rows]
+    # exactly the screen: one line less would leave the old frame's last line, one more scrolls.
+    # A taller page scrolls with ↑/↓ below the top bar (the Live view scrolls its events)
+    if len(lines) > term_rows:
+        top = 1 if pos + vis_len(tabs) + 2 + len(wifi) <= cols - 1 else 2
+        body, room = lines[top:], term_rows - top - 1
+        tracker.view_scroll = min(tracker.view_scroll, len(body) - room)
+        above, below = tracker.view_scroll, len(body) - room - tracker.view_scroll
+        lines = lines[:top] + body[above:above + room] + [color(
+            (f"▲ {above} lines above · " if above else "") + (f"▼ {below} more below · " if below else "")
+            + "↑/↓ scroll (or make the window taller)", GREY, use_color)]
+    else:
+        tracker.view_scroll = 0
     sys.stdout.write("\x1b[H" + "\x1b[K\r\n".join(fit(l, cols - 1) for l in lines) + "\x1b[K\x1b[J")
     sys.stdout.flush()
 
