@@ -150,13 +150,16 @@ function Overview({ meta, series }: { meta: RunMeta; series: Series | null }) {
           {" "}→ <b>{segmentShort(v.segment, meta.run.setup)}</b>
         </p>
       ) : r ? (
-        <p className="verdict muted">No clear place where the loss starts.</p>
-      ) : null}
-      {!r && meta.state !== "running" && (
-        <div className="note">
-          This run has no report (it was cut off): the numbers below come from the raw data. <code>./netdiag.py report netdiag-logs/{meta.id}</code> adds
-          the analysis (where the loss starts, events, timers).
-        </div>
+        <p className="verdict muted">
+          {r.live ? "Too early to tell where the loss starts." : "No clear place where the loss starts."}
+        </p>
+      ) : (
+        <p className="verdict muted">Analyzing…</p>
+      )}
+      {r?.live && (
+        <p className="muted">
+          Results so far, over the first {span(r.rounds * meta.run.interval)}: worked out again every 15 s while the run goes on.
+        </p>
       )}
       {meta.sleep && (
         <div className="note">The Mac slept from {clock(meta.sleep.asleep)} to {clock(meta.sleep.awake)}: the run stopped there.</div>
@@ -170,7 +173,7 @@ function Overview({ meta, series }: { meta: RunMeta; series: Series | null }) {
           const fromReport = r?.targets.find((t) => t.name === hops[0]!.name)?.p50;
           return fromReport != null
             ? <Tile label="latency to the ISP's first router" value={ms(fromReport)} sub="median" />
-            : <Tile label="latency to the ISP's first router" value={ms(medianOf(series?.latP50))} sub="median of the chart's bins (no report yet)" />;
+            : <Tile label="latency to the ISP's first router" value={ms(medianOf(series?.latP50))} sub="median of the chart's bins" />;
         })()}
       </div>
       {(meta.events || r?.timers?.length) && (

@@ -139,7 +139,11 @@ bun run start          # http://127.0.0.1:8417  (bun run dev: reloads on changes
 
 It lists the runs and shows a run's overview (where the loss starts, loss per part of the
 path) and its loss and latency over time: drag in a chart to zoom in, double-click to zoom
-out. A running run updates every second; zoom to its end and the view follows it. It listens on 127.0.0.1 only, as the runs contain IP addresses. `NETDIAG_LOGS` and `PORT`
+out. A running run updates every second; zoom to its end and the view follows it.
+The viewer has its own copy of the analysis (in TypeScript, the same results as `report`),
+so a run that was cut off gets its results too, and a running one shows its results so far
+(redone every 15 s). For a cut-off run without a report it writes `summary.json`, so
+`summarize` includes it. It listens on 127.0.0.1 only, as the runs contain IP addresses. `NETDIAG_LOGS` and `PORT`
 change the folder and the port. A run that was cut off shows its raw data; `report` adds the
 analysis.
 

@@ -223,3 +223,4 @@ __marimo__/
 netdiag-logs/
 .DS_Store
 node_modules/
+web/.golden/

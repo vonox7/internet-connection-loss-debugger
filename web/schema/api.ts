@@ -48,9 +48,11 @@ export interface RunMeta {
   start: number;
   end: number;
   targets: TargetInfo[];
-  /** from summary.json (written by `report`); null for a run without a report or still running */
-  report: Pick<SummaryJson, "verdict" | "comparisons" | "realtime" | "timers" | "slept" | "misread" | "targets"> | null;
-  /** loss events per segment (from events.json) */
+  /** the analysis (analysis/summary.ts, as `report` does it); null until it's done.
+   *  live: of a running run, the results so far (redone every 15 s), over `rounds` rounds */
+  report: ({ live: boolean; rounds: number }
+    & Pick<SummaryJson, "verdict" | "comparisons" | "realtime" | "timers" | "slept" | "misread" | "targets">) | null;
+  /** loss events per segment */
   events: { loss: Record<string, number>; spike: number } | null;
   streams: StreamFields[];
   /** stream tests' load windows, including one running or cut off */

@@ -6,6 +6,7 @@ import type { Server } from "bun";
 import { type BinPlan, bins, nextUpdate, plan } from "../analysis/bins.ts";
 import { groups, rounds } from "../analysis/model.ts";
 import type { LoadedRun, RunStore } from "./store.ts";
+import type { AnalysisResult } from "./analysis.ts";
 
 /** What the chart shows: the whole run, the last `follow` seconds, or a fixed range. */
 export type View = { bins: number } & ({ kind: "all" } | { kind: "follow"; seconds: number } | { kind: "range"; from: number; to: number });
@@ -35,10 +36,15 @@ function shapeKey(r: LoadedRun, silent: Set<string>): string {
   return `${d.windows.length}|${d.pendingStream?.[0] ?? ""}|${[...silent].join(",")}`;
 }
 
-export function liveResponse(
-  req: Request, server: Server<unknown>, store: RunStore, id: string,
-  meta: (r: LoadedRun) => unknown, silentOf: (r: LoadedRun) => Set<string>,
-): Response {
+/** What the stream needs of the server: the run's meta and silent targets from the analysis
+ *  done so far (without waiting for it), and that analysis. */
+export interface LiveSource {
+  analysis: (r: LoadedRun) => AnalysisResult | null;
+  meta: (r: LoadedRun, a: AnalysisResult | null) => unknown;
+  silent: (r: LoadedRun, a: AnalysisResult | null) => Set<string>;
+}
+
+export function liveResponse(req: Request, server: Server<unknown>, store: RunStore, id: string, src: LiveSource): Response {
   server.timeout(req, 0); // the stream stays open
   const view = parseView(new URL(req.url).searchParams);
   const enc = new TextEncoder();
@@ -60,12 +66,13 @@ export function liveResponse(
             return;
           }
           const d = r.data;
-          const silent = silentOf(r);
-          const metaKey = `${r.state}|${rounds(d)}|${r.summaryMtime}|${d.streams.length}|${d.pendingStream?.[0] ?? ""}`;
+          const a = src.analysis(r);
+          const silent = src.silent(r, a);
+          const metaKey = `${r.state}|${rounds(d)}|${a?.at}|${d.streams.length}|${d.pendingStream?.[0] ?? ""}`;
           let sent = false;
           if (metaKey !== lastMeta) {
             lastMeta = metaKey;
-            send("meta", meta(r));
+            send("meta", src.meta(r, a));
             sent = true;
           }
           const g = groups(d.targets, silent);
@@ -75,8 +82,8 @@ export function liveResponse(
           else if (u?.kind === "patch") send("patch", { b0: p.b0, series: bins(d, g, p.k, u.from, p.b1) });
           if (u) sent = true;
           last = p;
-          if (r.state === "finished" && r.summary) {
-            // the report is in: nothing will change anymore
+          if (r.state !== "running" && a && !a.live && a.rounds === rounds(d)) {
+            // stopped, and analyzed with all its rounds: nothing will change anymore
             send("done", {});
             ctrl.close();
             return;

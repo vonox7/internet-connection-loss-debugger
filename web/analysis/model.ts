@@ -42,7 +42,7 @@ export interface RunData {
   /** send time per round (wall clock, s) */
   t: Column<Float64Array>;
   /** per target, index = round: ms, NaN = lost, RESENT = answered after a resend */
-  rtt: Column<Float32Array>[];
+  rtt: Column<Float64Array>[];
   /** per target: round -> handshake ms of a resent TCP probe */
   resendMs: Map<number, number>[];
   /** per target, kept up to date as rounds are added: no answer, answered after a resend */
@@ -54,6 +54,14 @@ export interface RunData {
   windows: LoadWindow[];
   /** a stream_start without its result yet */
   pendingStream: LoadWindow | null;
+  /** clock checks against time.apple.com: [t, offset s, uncertainty s] */
+  clockChecks: [number, number, number][];
+  /** per minute (the last record of a minute wins): [minute, send ms, read ms, misread] */
+  quality: Map<number, [number, number, number, number]>;
+  /** wall times of replies this Mac read too late */
+  misread: number[];
+  /** per target: (wall time, new TTL) */
+  ttlChanges: [number, number | null][][];
   sleep: { asleep: number; awake: number; keep: number | null } | null;
   end: { t: number; reason: string } | null;
   traceroute: string | null;
@@ -64,7 +72,8 @@ export function emptyRun(run: RunJson): RunData {
     run,
     targets: run.targets,
     t: new Column((n) => new Float64Array(n)),
-    rtt: run.targets.map(() => new Column((n) => new Float32Array(n))),
+    // Float64, as in Python: the analysis compares RTTs against thresholds
+    rtt: run.targets.map(() => new Column((n) => new Float64Array(n))),
     resendMs: run.targets.map(() => new Map()),
     nanCount: run.targets.map(() => 0),
     resentCount: run.targets.map(() => 0),
@@ -72,6 +81,10 @@ export function emptyRun(run: RunJson): RunData {
     streams: [],
     windows: [],
     pendingStream: null,
+    clockChecks: [],
+    quality: new Map(),
+    misread: [],
+    ttlChanges: run.targets.map(() => []),
     sleep: null,
     end: null,
     traceroute: null,
@@ -107,6 +120,20 @@ export function addLog(d: RunData, r: LogRecord | { type: string }): void {
     case "traffic":
       d.traffic.push({ t: rec.t, bytesIn: rec.bytes_in, bytesOut: rec.bytes_out });
       break;
+    case "clock":
+      d.clockChecks.push([rec.t, rec.offset_s, rec.uncertainty_s]);
+      break;
+    case "quality":
+      d.quality.set(rec.minute, [rec.minute, rec.send_ms, rec.read_ms, rec.misread]);
+      break;
+    case "misread":
+      d.misread.push(rec.t);
+      break;
+    case "ttl": {
+      const i = d.targets.findIndex((t) => t.name === rec.target);
+      if (i >= 0 && rec.t != null) d.ttlChanges[i]!.push([rec.t, rec.ttl]);
+      break;
+    }
     case "stream_start":
       d.pendingStream = [rec.t, rec.until, rec.load];
       break;
