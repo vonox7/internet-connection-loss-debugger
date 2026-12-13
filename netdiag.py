@@ -16,7 +16,8 @@ the segment between them is your internet line. With a separate ONT/modem that
 has its own IP, pass it via --ont.
 
 `run` traces the first hops towards 1.1.1.1, then sends one probe to the home
-router, each traced hop and two internet hosts at the same moment. Where the
+router, each traced hop and the internet hosts at the same moment: ping (ICMP), a
+TCP handshake and a UDP request (DNS query, STUN like video calls) to the hosts. Where the
 loss rate steps up and stays up for everything behind it is where packets get
 lost:
 
@@ -68,6 +69,17 @@ RESENT = "resent"
 # well-known destinations, named in the dashboard
 KNOWN_HOSTS = {"1.1.1.1": "Cloudflare", "8.8.8.8": "Google", "208.67.222.222": "OpenDNS",
                "185.15.58.224": "Wikipedia", "9.9.9.9": "Quad9"}
+
+
+def is_icmp(t):
+    """An ICMP echo (ping) target, not a TCP or UDP one."""
+    return not t.port and not t.udp
+
+
+def probe_bytes(t):
+    """IP packet size of one probe and its answer: ICMP request and reply (IP + ICMP header +
+    payload, or the big size); TCP SYN / RST out, SYN-ACK in; a UDP query and its answer."""
+    return 60 if t.port or t.udp else (t.size or (48 if t.v6 else 20) + 8 + 25)
 
 
 def is_lost(v):
@@ -443,6 +455,13 @@ def clock_offset():
         return None
 
 
+def on_battery():
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        return "'Battery Power'" in subprocess.run(["pmset", "-g", "batt"], capture_output=True,
+                                                   text=True, timeout=5).stdout
+    return False
+
+
 def iface_counters(iface):
     out = subprocess.run(["netstat", "-b", "-I", iface], capture_output=True, text=True).stdout.splitlines()
     if len(out) < 2:
@@ -478,6 +497,52 @@ def trace_hops(dest, max_hops):
 MARKINGS = (("EF", 0xB8, "voice, top priority"), ("AF41", 0x88, "video, high priority"),
             ("CS1", 0x20, "background, lowest priority"))
 V6_HOSTS = {"2606:4700:4700::1111": "Cloudflare", "2001:4860:4860::8888": "Google"}
+# UDP probes: the protocol of video calls, game streaming and VoIP, which don't resend lost
+# packets. A DNS query (for a name the resolver has cached) to each destination that runs a
+# public resolver, and a STUN binding request (what video calls and WebRTC send to find their
+# public address) to Google's (Meet) and Cloudflare's STUN servers: (host, port, label).
+STUN_HOSTS = (("stun.l.google.com", 19302, "Google STUN"),
+              ("stun.cloudflare.com", 3478, "Cloudflare STUN"))
+DNS_PORT, DNS_NAME = 53, "google.com"
+STUN_COOKIE = 0x2112A442
+
+
+def udp_request(t, seq):
+    """The UDP probe for round `seq` (16 bits): a DNS query with seq as its id, or a STUN
+    binding request with seq in its transaction id."""
+    if t.udp == DNS_PORT:
+        qname = b"".join(bytes([len(p)]) + p.encode() for p in DNS_NAME.split(".")) + b"\0"
+        return struct.pack("!HHHHHH", seq, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+    return struct.pack("!HHI", 1, 0, STUN_COOKIE) + b"netdiag-" + struct.pack("!I", seq)
+
+
+def udp_reply_seq(t, data):
+    """The seq a UDP reply answers, or None if it isn't an answer to a probe."""
+    if t.udp == DNS_PORT:
+        if len(data) >= 12 and data[2] & 0x80:                  # QR bit: a response
+            return struct.unpack("!H", data[:2])[0]
+    elif len(data) >= 20 and data[0] & 0x01 and data[8:16] == b"netdiag-":   # success / error
+        return struct.unpack("!I", data[16:20])[0]
+    return None
+
+
+def udp_answers(addr, port, tries=3, timeout=1.0):
+    """Does addr answer the UDP probe on port (DNS or STUN)?"""
+    t = Target("check", addr, RANK_DEST, udp=port)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((addr, port))
+            s.settimeout(timeout)
+            for i in range(tries):
+                s.send(udp_request(t, 0xFFF0 + i))
+                with contextlib.suppress(socket.timeout):
+                    deadline = time.time() + timeout
+                    while time.time() < deadline:
+                        if udp_reply_seq(t, s.recv(2048)) is not None:
+                            return True
+    except OSError:
+        pass
+    return False
 
 
 def has_ipv6():
@@ -503,8 +568,8 @@ def extra_probes(targets, first_isp):
     overloaded queue drops both alike), priority markings (does the ISP's traffic management
     treat them differently?) and IPv6 (a different path through the ISP: no carrier-grade NAT)."""
     out = []
-    hop = next((t for t in targets if RANK_HOP <= t.rank < RANK_DEST and not t.port), None)
-    dest = next((t for t in targets if t.rank == RANK_DEST and not t.port), None)
+    hop = next((t for t in targets if RANK_HOP <= t.rank < RANK_DEST and is_icmp(t)), None)
+    dest = next((t for t in targets if t.rank == RANK_DEST and is_icmp(t)), None)
     for base in (hop, dest):
         if base:
             out.append(Target(f"{base.name}·1400B", base.addr, base.rank, base.hop, size=1400,
@@ -579,7 +644,7 @@ def python_reaches(addr, timeout=1.0):
 def check_local_network_access(targets):
     """macOS 15+ blocks apps without the Local Network permission from reaching devices on
     directly attached networks, while /sbin/ping still works. Detect that and say so."""
-    local = [t for t in targets if not t.port and t.rank < RANK_DEST and on_link(t.addr)]
+    local = [t for t in targets if is_icmp(t) and t.rank < RANK_DEST and on_link(t.addr)]
     if not local:
         return None
     ping_ok = answers_echo([t.addr for t in local])
@@ -715,9 +780,10 @@ def icmp_checksum(b):
 
 class Target:
     def __init__(self, name, addr, rank, hop=None, port=None, size=None, tos=0, v6=False,
-                 extra=False, label=None):
+                 extra=False, label=None, udp=None):
         self.name, self.addr, self.rank, self.hop = name, addr, rank, hop
         self.port = port       # None = ICMP echo, otherwise TCP connect to this port
+        self.udp = udp         # UDP probe to this port instead: 53 = DNS query, else STUN
         self.size = size       # ICMP: IP packet size in bytes (default: small)
         self.tos = tos         # IP TOS byte (priority marking) of the probes
         self.v6 = v6           # ICMPv6 instead of ICMP
@@ -737,8 +803,8 @@ class Target:
 
 class Prober:
     """Probes every target once per round: ICMP echo over an unprivileged ICMP socket,
-    or a TCP handshake for targets with a port (measures what real traffic sees, even
-    where ICMP is deprioritized)."""
+    a TCP handshake for targets with a port (measures what real traffic sees, even
+    where ICMP is deprioritized), or a UDP request (DNS / STUN) that the server answers."""
 
     def __init__(self, targets, interval, timeout=1.0, tcp_timeout=1.9):
         self.targets, self.interval, self.timeout = targets, interval, timeout
@@ -749,6 +815,19 @@ class Prober:
         base = os.getpid() & 0xFF00
         self.idents = {t.name: (base + i) & 0xFFFF for i, t in enumerate(targets)}
         self.by_ident = {self.idents[t.name]: t for t in targets}
+        # UDP: one connected socket per target; its probes are pending as (name, seq)
+        self.udp_socks = {}
+        for t in targets:
+            if t.udp:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setblocking(False)
+                s.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMP, 1)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 18)
+                with contextlib.suppress(OSError):     # no route now: the sends will fail
+                    s.connect((t.addr, t.udp))
+                self.udp_socks[s] = t
+                self.by_ident[t.name] = t
+        self.udp_sock_of = {t.name: s for s, t in self.udp_socks.items()}
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
         self.sock.settimeout(0.2)
         # the kernel stamps each reply on arrival, so the RTT stays exact even when this
@@ -765,9 +844,8 @@ class Prober:
                 with contextlib.suppress(OSError):
                     self.sock6.setsockopt(socket.IPPROTO_IPV6, opt, 1)
         self.tos = 0           # TOS currently set on the ICMP socket
-        # the probes' own traffic in kbit/s, each direction: ICMP request and reply (IP +
-        # ICMP header + payload, or the big size); TCP SYN / RST out, SYN-ACK in (~60 bytes)
-        per_round = sum(60 if t.port else (t.size or (48 if t.v6 else 20) + 8 + 25) for t in targets)
+        # the probes' own traffic in kbit/s, each direction
+        per_round = sum(map(probe_bytes, targets))
         self.probe_kbps = per_round * 8 / 1000 / interval
         # measurement quality per minute: [minute start, worst send delay ms, worst read
         # delay ms, replies read too late]
@@ -798,6 +876,8 @@ class Prober:
         if self.sock6:
             threading.Thread(target=self._recv_loop, args=(True,), daemon=True).start()
         threading.Thread(target=self._tcp_loop, daemon=True).start()
+        if self.udp_socks:
+            threading.Thread(target=self._udp_loop, daemon=True).start()
         threading.Thread(target=self._send_loop, daemon=True).start()
 
     def _send_loop(self):
@@ -833,6 +913,9 @@ class Prober:
                     t.rtt.append(...)  # Ellipsis = in flight
                     if t.port:
                         self._send_tcp(t, n)
+                        continue
+                    if t.udp:
+                        self._send_udp(t, n, seq)
                         continue
                     ident = self.idents[t.name]
                     # a big probe: pad to the IP packet size (20 bytes IP + 8 ICMP header)
@@ -870,6 +953,40 @@ class Prober:
             s.close()
             return
         self.tcp_pending[s] = (t, n, t0)
+
+    def _send_udp(self, t, n, seq):
+        sock = self.udp_sock_of[t.name]
+        self.pending[(t.name, seq)] = (n, time.time())
+        try:
+            sock.send(udp_request(t, seq))
+        except OSError:
+            t.rtt[n] = None       # no route / network down
+            self.pending.pop((t.name, seq), None)
+            with contextlib.suppress(OSError):    # the route may be back by the next round
+                sock.connect((t.addr, t.udp))
+
+    def _udp_loop(self):
+        socks = list(self.udp_socks)
+        while not self.stop.is_set():
+            try:
+                ready, _, _ = select.select(socks, [], [], 0.2)
+            except (OSError, ValueError):
+                time.sleep(0.05)
+                continue
+            for sock in ready:
+                t = self.udp_socks[sock]
+                try:
+                    data, anc, _, _ = sock.recvmsg(2048, 256)
+                except OSError:       # e.g. "port unreachable" from an earlier probe
+                    continue
+                read = now = time.time()
+                for lvl, typ, d in anc:
+                    if lvl == socket.SOL_SOCKET and typ == SCM_TIMESTAMP and len(d) >= 12:
+                        sec, usec = struct.unpack("qi", d[:12])
+                        now = sec + usec / 1e6
+                seq = udp_reply_seq(t, data)
+                if seq is not None:
+                    self._answered(t, (t.name, seq), now, read)
 
     def _tcp_loop(self):
         while not self.stop.is_set():
@@ -954,27 +1071,31 @@ class Prober:
             t = self.by_ident.get(ident)
             if typ != (129 if v6 else 0) or t is None:
                 continue
-            q = self._quality(read)
-            q[2] = max(q[2], (read - now) * 1000)
             if ttl is not None and ttl != t.ttl:
                 if t.ttl is not None:
                     t.ttl_changes.append((now, ttl))
                 t.ttl = ttl
             if tos is not None:
                 t.reply_tos[tos] += 1
-            with self.lock:
-                p = self.pending.pop((ident, seq), None)
-                if p is None:
-                    sent = self.expired.pop((ident, seq), None)
-                    if sent is not None and now - sent < self.timeout:
-                        # answered in time, but this Mac was too busy to read it before the
-                        # timeout: the tool's fault, not the network's
-                        self.misread.append(sent)
-                        self._quality(read)[3] += 1
-                    else:
-                        t.late += 1
-                    continue
-                t.rtt[p[0]] = (now - p[1]) * 1000
+            self._answered(t, (ident, seq), now, read)
+
+    def _answered(self, t, key, now, read):
+        """A reply to the pending probe `key` arrived at `now` (kernel time), read at `read`."""
+        q = self._quality(read)
+        q[2] = max(q[2], (read - now) * 1000)
+        with self.lock:
+            p = self.pending.pop(key, None)
+            if p is None:
+                sent = self.expired.pop(key, None)
+                if sent is not None and now - sent < self.timeout:
+                    # answered in time, but this Mac was too busy to read it before the
+                    # timeout: the tool's fault, not the network's
+                    self.misread.append(sent)
+                    self._quality(read)[3] += 1
+                else:
+                    t.late += 1
+                return
+            t.rtt[p[0]] = (now - p[1]) * 1000
 
     def done_rounds(self):
         """Number of leading rounds whose result is final for every target."""
@@ -1132,8 +1253,8 @@ class EventTracker:
         self.hist = {t.name: {} for t in prober.targets}    # see update()
         self.tz = time.localtime().tm_gmtoff      # buckets start on the local minute
         # per round with a loss on the ISP side (after the home router / ONT): (send time,
-        # share of those targets) for ICMP lost, TCP lost and TCP resent
-        self.isp_loss = {"icmp": [], "tcp_lost": [], "tcp_resent": []}
+        # share of those targets) for ICMP lost, TCP lost, TCP resent and UDP lost
+        self.isp_loss = {"icmp": [], "tcp_lost": [], "tcp_resent": [], "udp": []}
         self.periodic, self._period_at = None, 0
         self.scroll, self.seen, self.page = 0, 0, 1    # dashboard: events list position
         self.show_help = False      # dashboard: the explanation of the interval table (h key)
@@ -1141,12 +1262,14 @@ class EventTracker:
         self.trend_sel = None       # dashboard: highlighted line in a trend tab (↑/↓)
         self.out_dir = ""
 
-    def update(self):
+    def update(self, progress=None):
         upto = self.p.done_rounds()
         # the extra probes (packet size, marking, IPv6) only get counted, they stay out of
         # the events and the loss analysis
         targets = [t for t in self.p.targets if not t.extra]
         for n in range(self.done, upto):
+            if progress and n % 5000 == 0:
+                progress(n / upto, "finding the loss events")
             if n in (40, 200) or (n and n % 1000 == 0):
                 # a device that ignores this probe type would look like a permanent outage
                 w = min(n, 200)
@@ -1181,17 +1304,19 @@ class EventTracker:
                 if isinstance(v, float):
                     b = self.base.get(t.name)
                     # same rule as the yellow bars in the dashboard
-                    if b and not t.port and v > b + SPIKE_MS:
+                    if b and is_icmp(t) and v > b + SPIKE_MS:
                         spiky.append(t)
                     self.windows[t.name].append(v)
             if lost:
                 self.loss_t.append(self.p.send_t[n])
                 # ISP side = everything after the home router / ONT
-                icmp = [t for t in alive if t.rank > RANK_ONT and not t.port]
+                icmp = [t for t in alive if t.rank > RANK_ONT and is_icmp(t)]
                 tcp = [t for t in alive if t.rank > RANK_ONT and t.port]
+                udp = [t for t in alive if t.rank > RANK_ONT and t.udp]
                 for key, group, test in (("icmp", icmp, lambda v: v is None),
                                          ("tcp_lost", tcp, lambda v: v is None),
-                                         ("tcp_resent", tcp, lambda v: v is RESENT)):
+                                         ("tcp_resent", tcp, lambda v: v is RESENT),
+                                         ("udp", udp, lambda v: v is None)):
                     bad = sum(1 for t in group if test(t.rtt[n]))
                     if bad:
                         self.isp_loss[key].append((self.p.send_t[n], bad / len(group)))
@@ -1253,7 +1378,8 @@ def color(s, code, enabled):
 
 
 def probe_label(t):
-    kind = f"tcp:{t.port}" if t.port else "icmpv6" if t.v6 else "icmp"
+    kind = (f"tcp:{t.port}" if t.port else f"udp:{t.udp}" if t.udp else "icmpv6" if t.v6
+            else "icmp")
     return kind + (f", {t.size} bytes" if t.size else "") + (f", TOS 0x{t.tos:02x}" if t.tos else "")
 
 
@@ -1297,7 +1423,7 @@ def spark_cells(t, end, n_cols, per_col, base):
         # a flat line so the losses stand out. Yellow = a spike, the same rule as the events
         # (TCP handshake timing is too uneven to call spikes, like there).
         if base and max(nums) - base > SPIKE_MS:
-            ping.append((SPARK[8], None if t.port else WARN))
+            ping.append((SPARK[8], WARN if is_icmp(t) else None))
             continue
         # otherwise a typical reply of that second (3rd quartile), not the single slowest of
         # up to 20, which would turn every bit of jitter into a bump
@@ -1491,8 +1617,18 @@ def _interval_blocks(views, use_color):
 
 # blue: loss at a regular timer, in the loss-over-time chart (the terminal's own blue).
 TIMER_COLOR = "34"
-# the bold red used everywhere, as a background: terminals show bold red as bright red
-RED_BG = "101"
+# green: loss at any further timer
+OTHER_TIMER_COLOR = "38;5;35"
+
+
+def timer_color(k):
+    """The color of the k-th timer: the first has its own, all others share one."""
+    return OTHER_TIMER_COLOR if k else TIMER_COLOR
+
+
+def as_bg(code):
+    """A text color as a background (bold red: terminals show it as bright red)."""
+    return {"1;31": "101", "34": "44"}.get(code) or code.replace("38;5;", "48;5;")
 
 
 def at_timer(c, t):
@@ -1539,23 +1675,33 @@ def bucket_size(start, end, width):
     return 3600
 
 
-def bar_chart(cols, start, use_color, height, axis, bottom, top, top_bg):
-    """Stacked bars, one per time bucket: cols = [(bucket start, total %, bottom part %)].
-    The bottom part in color `bottom`, the rest in `top`; where both meet inside a cell, the
-    bottom part is drawn on a `top_bg` background."""
-    peak = max(c[1] for c in cols) or 0.01
+def bar_chart(cols, start, use_color, height, axis, colors):
+    """Stacked bars, one per time bucket: cols = [(bucket start, [% per part, bottom up])],
+    `colors` the parts' colors. Where two parts meet inside a cell, the lower one is drawn
+    on the upper one's color as background. The top cell of a bar can only have one color
+    (above it is empty): the part with most of it."""
+    peak = max(sum(c[1]) for c in cols) or 0.01
     rows = []
     for r in range(height - 1, -1, -1):
         row = ""
-        for _, p, bp in cols:
-            fill = min(8, max(0, max(1 if p else 0, round(p / peak * height * 8)) - 8 * r))
-            bfill = min(8, max(0, round(bp / peak * height * 8) - 8 * r))
-            if fill == 8 and 0 < bfill < 8 and use_color:
-                row += color(SPARK[bfill], f"{bottom};{top_bg}", True)
-            elif fill:
-                row += color(SPARK[fill], bottom if 2 * bfill >= fill else top, use_color)
-            else:
+        for _, parts in cols:
+            # where each part ends in this cell, in eighths (0 = below it, 8 = above it)
+            ends, acc = [], 0
+            for v in parts:
+                acc += v
+                ends.append(min(8, max(0, round(acc / peak * height * 8) - 8 * r)))
+            if acc and not r:
+                ends[-1] = max(1, ends[-1])       # any loss shows
+            fill = ends[-1]
+            share = [e - (ends[i - 1] if i else 0) for i, e in enumerate(ends)]
+            inside = sorted(sorted(range(len(parts)), key=lambda i: -share[i])[:2])
+            if not fill:
                 row += " "
+            elif fill == 8 and use_color and len(inside) == 2 and share[inside[0]] and share[inside[1]]:
+                row += color(SPARK[ends[inside[0]]], f"{colors[inside[0]]};{as_bg(colors[inside[1]])}", True)
+            else:
+                row += color(SPARK[fill], colors[max(range(len(parts)), key=lambda i: share[i])],
+                             use_color)
         label = f"{peak:5.2f}% ┤" if r == height - 1 else "       │"
         rows.append(color(label, GREY, use_color) + row)
     if axis:
@@ -1575,9 +1721,6 @@ def bar_chart(cols, start, use_color, height, axis, bottom, top, top_bg):
     return rows
 
 
-TCP_RESENT_BG = "48;5;178"      # WARN as a background
-
-
 def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
     """ICMP and TCP loss of the ISP-side targets: [(title, chart columns, chart colors,
     legend, [(row label, legend color, label color, [% per hour])], hour starts)].
@@ -1587,7 +1730,7 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
     timers = [c for c in timers if significance(c) >= (1 if live else 2)]
     pct = lambda n, rounds: 100 * n / rounds
     out = []
-    if isp["icmp"] or not (isp["tcp_lost"] or isp["tcp_resent"]):
+    if isp["icmp"] or not (isp["tcp_lost"] or isp["tcp_resent"] or isp.get("udp")):
         b = loss_by_time(isp["icmp"], start, end, interval, sig, size)
         h = loss_by_time(isp["icmp"], start, end, interval, timers, 3600)
         rows = [("loss", "", "1", [pct(x[2], x[1]) for x in h]),
@@ -1595,13 +1738,17 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
         for k, c in enumerate(timers):
             ok = significance(c) == 2
             rows.append((f"every {c['period']} s" + ("" if ok or not live else " (maybe)"),
-                         TIMER_COLOR if ok else "", "" if ok else WARN, [pct(x[3][k], x[1]) for x in h]))
-        names = ", ".join(f"every {c['period']} s" for c in sig)
-        legend = (color("█", "1;31", use_color) + " random loss   " + (
-            color("█", TIMER_COLOR, use_color) + f" at a regular timer ({names})" if sig else
-            color("no statistically significant timer found", GREY, use_color)))
-        out.append(("ICMP (ping)", [(x[0], pct(x[2], x[1]), pct(sum(x[3]), x[1])) for x in b],
-                    (TIMER_COLOR, "1;31", RED_BG), legend, rows, [x[0] for x in h]))
+                         timer_color(sig.index(c)) if ok else "", "" if ok else WARN,
+                         [pct(x[3][k], x[1]) for x in h]))
+        legend = color("█", "1;31", use_color) + " random loss   " + (
+            color("█", TIMER_COLOR, use_color) + f" at the timer every {sig[0]['period']} s" + (
+                "   " + color("█", OTHER_TIMER_COLOR, use_color) + " at the other timers (every "
+                + ", ".join(str(c["period"]) for c in sig[1:]) + " s)" if sig[1:] else "")
+            if sig else color("no statistically significant timer found", GREY, use_color))
+        # bottom up: the first timer, the other timers, the random rest
+        out.append(("ICMP (ping)", [(x[0], [pct(x[3][0], x[1]) if sig else 0, pct(sum(x[3][1:]), x[1]),
+                                            pct(x[2] - sum(x[3]), x[1])]) for x in b],
+                    (TIMER_COLOR, OTHER_TIMER_COLOR, "1;31"), legend, rows, [x[0] for x in h]))
     if isp["tcp_lost"] or isp["tcp_resent"]:
         lb = loss_by_time(isp["tcp_lost"], start, end, interval, [], size)
         rb = loss_by_time(isp["tcp_resent"], start, end, interval, [], size)
@@ -1612,37 +1759,46 @@ def loss_blocks(isp, start, end, interval, timers, size, use_color, live):
                 ("lost", "1;31", "", [pct(l[2], l[1]) for l in lh])]
         legend = (color("█", WARN, use_color) + " resent (answered after a resend)   "
                   + color("█", "1;31", use_color) + " lost (no answer even after a resend)")
-        out.append(("TCP (handshakes)", [(l[0], pct(l[2] + r[2], l[1]), pct(l[2], l[1]))
+        out.append(("TCP (handshakes)", [(l[0], [pct(l[2], l[1]), pct(r[2], r[1])])
                                          for l, r in zip(lb, rb)],
-                    ("1;31", WARN, TCP_RESENT_BG), legend, rows, [x[0] for x in lh]))
+                    ("1;31", WARN), legend, rows, [x[0] for x in lh]))
+    if isp.get("udp"):
+        b = loss_by_time(isp["udp"], start, end, interval, [], size)
+        h = loss_by_time(isp["udp"], start, end, interval, [], 3600)
+        rows = [("loss", "1;31", "1", [pct(x[2], x[1]) for x in h])]
+        legend = color("█", "1;31", use_color) + " lost (UDP isn't resent: a video call or game " \
+                                                  "stream just misses it)"
+        out.append(("UDP (DNS, STUN: like calls, games)", [(x[0], [pct(x[2], x[1])]) for x in b],
+                    ("1;31",), legend, rows, [x[0] for x in h]))
     return out
 
 
-def loss_over_time(isp, start, end, interval, timers, cols, use_color, live):
+def loss_over_time(isp, start, end, interval, timers, cols, use_color, live, height=5):
     """The loss-over-time section: per protocol a chart and the loss per hour (live: next
     to each other, hours as columns; report: below each other, hours as rows)."""
     what = "average loss of the targets after your router / ONT (the ISP side)"
     if live:
-        # both protocols side by side if they fit, else below each other
-        for width in ((cols - 1) // 2 - 2, cols - 1):
+        # the protocols side by side if they fit, else fewer per row
+        n = len(loss_blocks(isp, start, end, interval, [], 3600, False, True))
+        for per_row in range(n, 0, -1):
+            width = (cols - 1) // per_row - (2 if per_row > 1 else 0)
             size = bucket_size(start, end, width)
-            blocks = [_live_block(b, start, width, use_color)
+            blocks = [_live_block(b, start, width, use_color, height)
                       for b in loss_blocks(isp, start, end, interval, timers, size, use_color, True)]
-            if width == cols - 1 or all(max(map(vis_len, b)) <= width for b in blocks):
+            if per_row == 1 or all(max(map(vis_len, b)) <= width for b in blocks):
                 break
         out = [headline(f"Loss over time · {what}, {size // 60} min per column", cols, use_color)]
-        if width < cols - 1 and len(blocks) == 2:
-            w = width + 4
-            return out + [a + " " * (w - vis_len(a)) + b for a, b in itertools.zip_longest(
-                *blocks, fillvalue="")]
-        for i, b in enumerate(blocks):
-            out += ([""] if i else []) + b
+        w = width + 4
+        for i in range(0, len(blocks), per_row):
+            out += ([""] if i else []) + [
+                "".join(x + " " * (w - vis_len(x)) for x in row[:-1]) + row[-1]
+                for row in itertools.zip_longest(*blocks[i:i + per_row], fillvalue="")]
         return out
     size = bucket_size(start, end, cols)
     out = [color(f"  {what}, {size // 60} min per column", HELP, use_color)]
     for title, chart, colors, legend, rows, hours in loss_blocks(
             isp, start, end, interval, timers, size, use_color, False):
-        out += ["", "  " + title] + bar_chart(chart, start, use_color, 5, True, *colors)
+        out += ["", "  " + title] + bar_chart(chart, start, use_color, 5, True, colors)
         out += ["        " + legend, ""]
         out.append(color("  hour " + "".join(f"{r[0]:>{max(8, len(r[0]) + 2)}}" for r in rows),
                          GREY, use_color))
@@ -1652,11 +1808,11 @@ def loss_over_time(isp, start, end, interval, timers, cols, use_color, live):
     return out
 
 
-def _live_block(block, start, width, use_color):
+def _live_block(block, start, width, use_color, height=5):
     """One protocol: title, chart and loss per hour (hours as columns) side by side, or
     stacked if both don't fit `width`. The row labels double as the chart's legend."""
     title, chart, colors, _, rows, hours = block
-    chart = bar_chart(chart, start, use_color, 5, False, *colors)
+    chart = bar_chart(chart, start, use_color, height, False, colors)
     lw = max(len(r[0]) for r in rows) + 4
 
     def table(n):
@@ -1729,8 +1885,15 @@ def comparisons(prober, tracker):
         if any(v for _, v in marks):
             pairs("Priority marking", t, [("none", t)] + marks,
                   "all markings treated alike", "treated differently")
+    for t in prober.targets:
+        if is_icmp(t) and not t.extra and t.rank == RANK_DEST:
+            tcp = next((x for x in prober.targets if x.port and x.addr == t.addr and not x.extra), None)
+            udp = next((x for x in prober.targets if x.udp and x.addr == t.addr and not x.extra), None)
+            if udp:
+                pairs("Protocol", t, [("ICMP", t)] + ([("TCP", tcp)] if tcp else []) + [("UDP", udp)],
+                      "UDP is treated like the rest", "the protocols are treated differently")
     v6 = [(by.get(a), by.get(b)) for a, b in (
-        (next((t.name for t in prober.targets if RANK_HOP <= t.rank < RANK_DEST and not t.port
+        (next((t.name for t in prober.targets if RANK_HOP <= t.rank < RANK_DEST and is_icmp(t)
                and not t.extra), None), "v6-isp"), ("1.1.1.1", "v6-cloudflare"), ("8.8.8.8", "v6-google"))]
     for t4, t6 in v6:
         if t4 and t6:
@@ -1772,13 +1935,17 @@ def comparisons(prober, tracker):
         f" (last: {max(changes, key=lambda c: c[1])[0].name} at {clock(max(c[1] for c in changes))})"
         if changes else "") + " (the reply's TTL counts the routers on the way: a change = a new route)"
     out.append(("Routes", routes))
-    order = ["Direction", "Packet size", "Priority marking", "IPv4 vs IPv6"]
+    order = ["Direction", "Protocol", "Packet size", "Priority marking", "IPv4 vs IPv6"]
     out.sort(key=lambda o: order.index(o[0]) if o[0] in order else len(order))
     if prober.clock_checks:
-        offs = [f"{o * 1000:+.0f} ms (±{u * 1000:.0f})" for _, o, u in prober.clock_checks]
-        worst = max(abs(o) for _, o, _ in prober.clock_checks)
-        out.append(("Mac clock", f"off from time.apple.com by {' at the start, '.join(offs)}"
-                    + (" at the end" if len(offs) > 1 else "") + (
+        cc = list(prober.clock_checks)
+        offs = [f"{o * 1000:+.0f} ms (±{u * 1000:.0f})" for _, o, u in (cc[0], cc[-1])]
+        worst = max(abs(o) for _, o, _ in cc)
+        out.append(("Mac clock", f"off from time.apple.com by {offs[0]} at the start"
+                    + (f", {offs[1]} at the end" if len(cc) > 1 else "")
+                    + (f", between {min(o for _, o, _ in cc) * 1000:+.0f} and "
+                       f"{max(o for _, o, _ in cc) * 1000:+.0f} ms in all {len(cc)} checks"
+                       if len(cc) > 2 else "") + (
                         ": timer moments and their drift are measured right" if worst < 0.05 else
                         ": off by more than 50 ms, timer moments are shifted by that much")))
     q = prober.quality
@@ -1817,7 +1984,7 @@ def trends(prober, tracker, link_samples=()):
                     break
         return out
 
-    main = [t for t in prober.targets if not t.extra and not t.port and t.rank > RANK_ONT]
+    main = [t for t in prober.targets if not t.extra and is_icmp(t) and t.rank > RANK_ONT]
     hop = next((t for t in main if t.rank < RANK_DEST), None)
     dests = [t for t in main if t.rank == RANK_DEST]
     name = lambda t: KNOWN_HOSTS.get(t.addr, t.name) if t.rank == RANK_DEST else f"ISP first hop ({t.name})"
@@ -1830,6 +1997,11 @@ def trends(prober, tracker, link_samples=()):
         groups.append(("TCP to the destinations", "%", [
             ("resent (TCP recovered it)", share(tot(2), tot(0))),
             ("lost (even after a resend)", share(tot(1), tot(0)))]))
+    udp = [t for t in prober.targets if t.udp and not t.extra and t.rank == RANK_DEST]
+    if udp:
+        groups.append(("UDP per destination (video calls, games)", "%", [
+            (t.label or KNOWN_HOSTS.get(t.addr, t.name) + (" DNS" if t.udp == DNS_PORT else ""), lost(t))
+            for t in udp]))
     groups.append(("Latency, median", "ms", [(name(t), p50(t)) for t in ([hop] if hop else []) + dests]))
     quick = [t for t in tcp if sum(x[3] for x in hist[t.name].values()) >= 3]
     if quick:
@@ -1877,13 +2049,17 @@ def trends(prober, tracker, link_samples=()):
     if prober.quality:
         groups.append(("Measurement", "ms", [("worst read delay", per_bucket(
             [(m + 30, b) for m, _, b, _ in prober.quality if m], lambda v: max(x[1] for x in v)))]))
-    loss = ("Loss per destination", "TCP to the destinations", "Latency", "Direction")
+    if prober.clock_checks:
+        groups.append(("Mac clock", "ms", [("off from time.apple.com", per_bucket(
+            list(prober.clock_checks), lambda v: statistics.mean(x[1] for x in v) * 1000))]))
+    loss = ("Loss per destination", "TCP to the destinations", "UDP per destination", "Latency",
+            "Direction")
     out = []
     for title, unit, rows in groups:
         rows = [(label, vals) for label, vals in rows if vals]
         if rows:        # a topic without any data yet is left out
             out.append((title, unit, rows, "loss" if title.startswith(loss) else
-                        "raw" if title in ("Routes", "Measurement") else "tests"))
+                        "raw" if title in ("Routes", "Measurement", "Mac clock") else "tests"))
     return out
 
 
@@ -2098,8 +2274,9 @@ def event_line(e, interval, use_color, timers=()):
     ts = clock(e["t"])
     dur = fmt_dur(e["rounds"] * interval)
     if e["kind"] == "loss":
-        timer = next((c for c in timers if at_timer(c, e["t"])), None)
-        tag = color(f"  ({timer['period']} s timer)", TIMER_COLOR, use_color) if timer else ""
+        k = next((k for k, c in enumerate(timers) if at_timer(c, e["t"])), None)
+        tag = (color(f"  ({timers[k]['period']} s timer)", timer_color(k), use_color)
+               if k is not None else "")
         return f"{ts}  {color('LOSS ', '1;31', use_color)}  {dur:>7}  {e['desc']}{tag}"
     return (f"{ts}  {color('SPIKE', WARN, use_color)}  {dur:>7}  {e['desc']} "
             f"(up to {e['peak']:.0f} ms)")
@@ -2182,6 +2359,10 @@ VIEWS = ("Live", "Timeline", "Tests", "Trends", "Test trends", "Raw")
 GROUPS = (
     ("Direction", "a lost TCP reply is resent by the server, a lost request by macOS (after "
      "~1 s). Servers that resend sooner (Google: ~0.3 s) show which way packets get lost"),
+    ("Protocol", "video calls and game streaming use UDP and don't resend lost packets. The "
+     "same destination with ping (ICMP), a TCP handshake and a UDP request (DNS; STUN, what video "
+     "calls use to set up their connection). Different loss = the ISP treats the protocols "
+     "differently"),
     ("Packet size", "bit errors on a line hit big packets more often than small ones; an "
      "overloaded queue drops both alike"),
     ("Priority marking", "packets can ask for priority with a marking; the ISP's first hop copies "
@@ -2205,7 +2386,7 @@ def detail_groups(prober, tracker, cols, use_color):
     """The extra probes for the Details view, grouped by question, each next to the normal
     probe it's compared with, with an explanation and the current verdict."""
     by = {t.name: t for t in prober.targets}
-    main = [t for t in prober.targets if not t.extra and not t.port]
+    main = [t for t in prober.targets if not t.extra and is_icmp(t)]
     verdicts = cached_comparisons(prober, tracker)
     groups = {title: [] for title, _ in GROUPS}
     for t in prober.targets:
@@ -2214,6 +2395,15 @@ def detail_groups(prober, tracker, cols, use_color):
             fast = any(topic == "Direction" and text.startswith(t.name + ":") for topic, text in verdicts)
             groups["Direction"].append((t, f"{KNOWN_HOSTS.get(t.addr, t.addr)}: " + (
                 "resends quickly, direction known" if fast else "resends after ~1 s, like macOS")))
+    for t in main:
+        if t.rank == RANK_DEST and any(x.udp and x.addr == t.addr for x in prober.targets):
+            name = KNOWN_HOSTS.get(t.addr, t.addr)
+            groups["Protocol"] += [(t, f"{name}: ICMP (ping)")] + [
+                (x, f"{name}: " + (f"TCP handshake" if x.port else "UDP DNS query"))
+                for x in prober.targets if not x.extra and x.addr == t.addr and (x.port or x.udp)]
+    stun = [t for t in prober.targets if t.udp and t.udp != DNS_PORT and not t.extra]
+    if stun:
+        groups["Protocol"] += [(t, f"{t.label or t.addr}: UDP STUN request") for t in stun]
     for t in main:
         if f"{t.name}·1400B" in by:
             groups["Packet size"] += [(t, "small: 53 bytes"), by[f"{t.name}·1400B"]]
@@ -2249,7 +2439,7 @@ def probe_table(prober, tracker, entries, title, cols, use_color, compact=False)
     done = tracker.done
     rows = [e if isinstance(e, (tuple, str)) else (e, None) for e in entries]
     targets = [e[0] for e in rows if not isinstance(e, str)]
-    label = lambda t: f"{t.addr}:{t.port}" if t.port else t.addr
+    label = lambda t: f"{t.addr}:{t.port}" if t.port else f"{t.addr} udp/{t.udp}" if t.udp else t.addr
     name_of = lambda t, l2: l2 or t.label or (KNOWN_HOSTS.get(t.addr, t.name) if t.rank == RANK_DEST
                                              else t.name)
     aw = max(len(label(t)) for t in targets) + 2
@@ -2361,33 +2551,44 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
         lines.append("")
         lines += events_view(tracker, prober.interval, cols, term_rows - 1 - len(lines), use_color)
     elif tracker.view == 1:
-        views = getattr(tracker, "_views", None)
-        cache = getattr(tracker, "_over_time", None)
-        if done and (not cache or time.time() - cache[0] >= 10 or cache[1] is not views
-                     or cache[2] != cols):
-            timers = views[0][5] if views else []
-            cache = tracker._over_time = (time.time(), views, cols, loss_over_time(
-                tracker.isp_loss, prober.send_t[0], prober.send_t[done - 1], prober.interval,
-                timers, cols, use_color, True))
-        if cache:
-            lines += cache[3] + [""]
         if getattr(tracker, "_intervals_busy", None):
             status = "recalculating…"
         else:
             age = time.time() - tracker._intervals[0]
             status = (f"updated {age:.0f} s ago, next in "
                       f"{max(0, tracker._intervals_every - age):.0f} s")
-        lines.append(headline(f"Regular loss intervals · {status} · h = "
-                              + ("hide help" if tracker.show_help else "help"), cols, use_color))
+        tail = [headline(f"Regular loss intervals · {status} · h = "
+                         + ("hide help" if tracker.show_help else "help"), cols, use_color)]
         if tracker.show_help:
-            lines += [color(l, HELP, use_color) for l in wrap(INTERVAL_HELP, cols - 2, "").split("\n")]
+            tail += [color(l, HELP, use_color) for l in wrap(INTERVAL_HELP, cols - 2, "").split("\n")]
         w = max(map(vis_len, blocks[0])) + 6
         if len(blocks) == 2 and cols - 1 >= w + max(map(vis_len, blocks[1])):  # side by side
             for a, b in itertools.zip_longest(*blocks, fillvalue=""):
-                lines.append(a + " " * (w - vis_len(a)) + b)
+                tail.append(a + " " * (w - vis_len(a)) + b)
         else:
             for i, b in enumerate(blocks):
-                lines += ([""] if i else []) + b
+                tail += ([""] if i else []) + b
+        views = getattr(tracker, "_views", None)
+        cache = getattr(tracker, "_over_time", None)
+        room = term_rows - len(lines) - len(tail) - 1     # lines for the loss-over-time part
+        if done and (not cache or time.time() - cache[0] >= 10 or cache[1] is not views
+                     or cache[2] != (cols, room)):
+            timers = views[0][5] if views else []
+            chart = lambda h: loss_over_time(
+                tracker.isp_loss, prober.send_t[0], prober.send_t[done - 1], prober.interval,
+                timers, cols, use_color, True, h)
+            # taller bars if the screen has the room (up to 16 lines): small parts of a
+            # stack only show once the bar is higher than one line
+            out = chart(5)
+            for extra in (room - len(out), (room - len(out)) // 2):
+                taller = chart(5 + min(11, extra)) if extra > 0 else out
+                if len(taller) <= room:
+                    out = taller
+                    break
+            cache = tracker._over_time = (time.time(), views, (cols, room), out)
+        if cache:
+            lines += cache[3] + [""]
+        lines += tail
     elif tracker.view == 2:
         lines += probe_table(prober, tracker, detail_groups(prober, tracker, cols, use_color),
                              "Tests: what kind of loss is it? Each extra probe is next to the "
@@ -2414,7 +2615,7 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
         if "Routes" in verdicts:
             lines.append(color("  → " + verdicts["Routes"], "1", use_color))
         for t in targets:
-            if t.port:
+            if not is_icmp(t):
                 continue
             tos = ", ".join(f"0x{k:02x} {100 * v / max(1, sum(t.reply_tos.values())):.0f}%"
                             for k, v in t.reply_tos.most_common(2))
@@ -2443,9 +2644,12 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
         if prober.status_runs:
             lines.append(f"  --status-cmd ran {prober.status_runs}× (status.txt)")
         lines.append(f"  everything is logged to {tracker.out_dir}/ during the run")
-        routes = trend_lines(prober, tracker, cols, use_color, part="raw")
-        if routes:
-            lines += [""] + routes
+        cache = getattr(tracker, "_raw", None)
+        if not cache or time.time() - cache[0] >= 10 or cache[1] != cols:
+            cache = tracker._raw = (time.time(), cols, trend_lines(prober, tracker, cols, use_color,
+                                                                   part="raw"))
+        if cache[2]:
+            lines += [""] + cache[2]
     # exactly the screen: one line less would leave the old frame's last line, one more scrolls
     lines = lines[:term_rows]
     sys.stdout.write("\x1b[H" + "\x1b[K\r\n".join(fit(l, cols - 1) for l in lines) + "\x1b[K\x1b[J")
@@ -2601,6 +2805,31 @@ def cmd_run(args):
         su.done(", ".join(ok) or "none answers on port 80/443", "✓" if ok else "⚠")
         if none:
             su.note(f"no open port 80/443, skipped: {', '.join(none)}")
+    if args.udp:
+        su.step("UDP probes, like video calls and games: DNS queries and STUN requests")
+        cand = [(f"{t.name}:dns", t.addr, DNS_PORT, None) for t in targets
+                if t.rank == RANK_DEST and is_icmp(t)]
+        for host, port, label in STUN_HOSTS:
+            with contextlib.suppress(OSError):
+                cand.append((f"stun-{label.split()[0].lower()}", socket.gethostbyname(host), port, label))
+        found = [None] * len(cand)
+
+        def check(i):
+            if udp_answers(cand[i][1], cand[i][2]):
+                found[i] = cand[i]
+
+        threads = [threading.Thread(target=check, args=(i,)) for i in range(len(cand))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        for name, addr, port, label in filter(None, found):
+            targets.append(Target(name, addr, RANK_DEST, udp=port, label=label))
+        ok = [f"{label or KNOWN_HOSTS.get(addr, addr)} {addr}:{port}" for _, addr, port, label in filter(None, found)]
+        su.done(", ".join(ok) or "none answers", "✓" if ok else "⚠")
+        none = [f"{c[1]}:{c[2]}" for c, f in zip(cand, found) if not f]
+        if none:
+            su.note(f"no answer, skipped: {', '.join(none)}")
     if args.extra:
         su.step("Extra probes for the Tests tab (big packets, priority markings, IPv6)")
         extra = extra_probes(targets, first_isp)
@@ -2616,6 +2845,17 @@ def cmd_run(args):
     clock_start = (time.time(), *c) if c else None
     su.done(f"{c[0] * 1000:+.0f} ms off time.apple.com" if c else "time.apple.com not reachable",
             "✓" if c else "⚠")
+    su.step("Keeping this Mac awake during the test")
+    # no idle sleep while this process lives (and none at all on the charger); closing the
+    # lid on battery still sleeps
+    awake = None
+    with contextlib.suppress(OSError):
+        awake = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    su.done("ok" if awake else "caffeinate not found", "✓" if awake else "⚠")
+    if on_battery():
+        su.note("on battery: connect the charger for a long run (the test stops when the Mac "
+                "sleeps), and keep the lid open", "⚠")
     setup = "direct" if direct else "router+ont" if ont else "router"
     write_run_json(out_dir, targets, {
         "start": time.time(), "argv": sys.argv[1:], "interval": args.interval, "link": link,
@@ -2669,8 +2909,14 @@ def cmd_run(args):
         c = clock_offset()
         if c:
             prober.clock_checks.append((time.time(), *c))
+
+    def watch_clock():
+        # every 10 min: a timer's drift only counts if the Mac's own clock stayed put
+        while not prober.stop.wait(600):
+            check_clock()
     if clock_start:
         prober.clock_checks.append(clock_start)
+    threading.Thread(target=watch_clock, daemon=True).start()
     if args.status_cmd:
         threading.Thread(target=run_status, daemon=True).start()
     tty = sys.stdout.isatty()
@@ -2793,7 +3039,8 @@ def save_probes(prober, upto, out_dir):
     prober.saved = max(start, upto)
 
 
-TARGET_FIELDS = ("name", "addr", "rank", "hop", "port", "size", "tos", "v6", "extra", "label")
+# run.json of older versions has no "udp" (Target's default applies)
+TARGET_FIELDS = ("name", "addr", "rank", "hop", "port", "size", "tos", "v6", "extra", "label", "udp")
 
 
 def write_run_json(out_dir, targets, info):
@@ -2819,7 +3066,7 @@ class Replay:
     replay = True
     timeout, tcp_timeout, keep, status_runs = 1.0, 1.9, None, 0
 
-    def __init__(self, folder):
+    def __init__(self, folder, progress=None):
         run = read_run_json(folder)
         if not run:
             sys.exit(f"{folder}: not a run of this version of netdiag (no run.json version "
@@ -2827,16 +3074,25 @@ class Replay:
         self.run = run
         path = os.path.join(folder, "summary.json")
         self.summary = json.load(open(path)) if os.path.exists(path) else {}
-        self.targets = [Target(**{k: d[k] for k in TARGET_FIELDS}) for d in run["targets"]]
+        self.targets = [Target(**{k: d[k] for k in TARGET_FIELDS if k in d}) for d in run["targets"]]
         by = {t.name: t for t in self.targets}
-        with open(os.path.join(folder, "probes.csv")) as f:
-            r = csv.reader(f)
+        path = os.path.join(folder, "probes.csv")
+        size, read = max(1, os.path.getsize(path)), 0
+        with open(path) as f:
+            def counted():
+                nonlocal read
+                for line in f:
+                    read += len(line)
+                    yield line
+            r = csv.reader(counted())
             cols = [by[n] for n in next(r)[2:]]
             self.send_t = []
             for row in r:
                 if len(row) != len(cols) + 2:      # cut off by a crash
                     break
                 n = len(self.send_t)
+                if progress and n % 5000 == 0:
+                    progress(read / size, "reading the probes")
                 self.send_t.append(float(row[1]))
                 for t, v in zip(cols, row[2:]):
                     if not v:
@@ -2853,6 +3109,12 @@ class Replay:
         self.misread = [0] * self.summary.get("misread", 0)
         self.argv = run.get("argv")
         self.clock_checks = self.summary.get("clock") or run.get("clock") or []
+        with contextlib.suppress(OSError, ValueError):     # a run that never wrote its summary
+            with open(os.path.join(folder, "clock.csv")) as f:
+                next(f)
+                checks = [tuple(float(x) for x in line.split(",")) for line in f if line.strip()]
+            if len(checks) > len(self.clock_checks):
+                self.clock_checks = checks
         self.traffic, self.quality = [], []
         with contextlib.suppress(OSError, ValueError):
             with open(os.path.join(folder, "traffic.csv")) as f:
@@ -2873,8 +3135,7 @@ class Replay:
         with contextlib.suppress(OSError, ValueError):
             w = json.load(open(os.path.join(folder, "wifi.json")))
             self.wifi_scan, self.wifi_samples = w.get("scan"), w.get("samples", [])
-        per_round = sum(60 if t.port else (t.size or (48 if t.v6 else 20) + 8 + 25)
-                        for t in self.targets)
+        per_round = sum(map(probe_bytes, self.targets))
         self.probe_kbps = per_round * 8 / 1000 / self.interval
 
     def done_rounds(self):
@@ -2900,19 +3161,38 @@ def fmt_span(sec):
             f"{int(sec // 3600)} h {int(sec % 3600 // 60):02d} min")
 
 
+def load_run(folder, draw):
+    """Read a saved run and go through its rounds, showing the progress: draw(text) shows
+    one line. Returns (Replay, EventTracker)."""
+    last = [0.0]
+
+    def progress(part, what, lo=0.0, hi=1.0):
+        if time.time() - last[0] >= 0.1 or part >= 1:
+            last[0] = time.time()
+            share = lo + (hi - lo) * part
+            draw(f"{bar(share, 30)} {100 * share:3.0f}%  {what}…")
+    # roughly the time each step takes: reading 13%, the rounds 52%, the interval scan
+    # (done with the first drawing, in one go) the rest
+    rp = Replay(folder, lambda part, what: progress(part, what, 0.0, 0.13))
+    apply_setup(rp.run["setup"])
+    tracker = EventTracker(rp, rp.run["link_label"])
+    tracker.out_dir = folder
+    tracker.update(lambda part, what: progress(part, what, 0.13, 0.65))
+    progress(1, "looking for regular loss intervals", 0.65, 0.65)
+    return rp, tracker
+
+
 def view_run(folder):
     """Show a saved run in the dashboard (on the alternate screen, keys in cbreak mode,
     both set up by the caller) until q. Returns False if it can't be read."""
     if not read_run_json(folder):
         return False
-    sys.stdout.write("\x1b[H\x1b[2J\r\n  " + color("netdiag", "1", True)
-                     + f"  reading {os.path.basename(folder)}…\x1b[K")
-    sys.stdout.flush()
-    rp = Replay(folder)
-    apply_setup(rp.run["setup"])
-    tracker = EventTracker(rp, rp.run["link_label"])
-    tracker.out_dir, tracker.viewer, tracker.quit = folder, True, False
-    tracker.update()
+    def draw(text):
+        sys.stdout.write("\x1b[H\r\n  " + color("netdiag", "1", True)
+                         + f"  reading {os.path.basename(folder)}\x1b[K\r\n\r\n  {text}\x1b[K\x1b[J")
+        sys.stdout.flush()
+    rp, tracker = load_run(folder, draw)
+    tracker.viewer, tracker.quit = True, False
     stop = threading.Event()
     keys = threading.Thread(target=read_keys, args=(tracker, stop), daemon=True)
     keys.start()
@@ -3049,16 +3329,16 @@ def cmd_home(args):
 
 def cmd_report(args):
     """Analyze a saved run again, with this version of the analysis."""
-    rp = Replay(args.dir)
+    tty = sys.stdout.isatty()
+    print(f"Analyzing {args.dir} again...")
+    rp, tracker = load_run(args.dir, lambda text: tty and print(f"\r  {text}\x1b[K", end="", flush=True))
+    if tty:
+        print("\r\x1b[K", end="")
     old, kept = os.path.join(args.dir, "report.txt"), os.path.join(args.dir, "report.before.txt")
     if os.path.exists(old) and not os.path.exists(kept):
         shutil.copy(old, kept)      # the first report stays around for comparison
     setup, link = rp.run["setup"], rp.run["link"]
-    apply_setup(setup)
-    tracker = EventTracker(rp, rp.run["link_label"])
-    tracker.out_dir = args.dir
-    print(f"Analyzing {args.dir} again ({len(rp.send_t)} probe rounds)...")
-    tracker.update()
+    print(f"{len(rp.send_t)} probe rounds.")
     errs = [(t, e) for t, _, _, e in rp.traffic]
     report(rp, tracker, link, rp.run["iface"], rp.wifi_scan, rp.wifi_samples, None, args.dir, errs,
            setup)
@@ -3077,12 +3357,15 @@ def save_logs(prober, out_dir):
     with open(os.path.join(out_dir, "quality.csv"), "w") as f:
         f.write("minute,worst_send_delay_ms,worst_read_delay_ms,replies_read_too_late\n")
         f.writelines(f"{m:.0f},{a:.1f},{b:.1f},{c}\n" for m, a, b, c in list(prober.quality))
+    with open(os.path.join(out_dir, "clock.csv"), "w") as f:
+        f.write("time,offset_s,uncertainty_s\n")
+        f.writelines(f"{t:.1f},{o:.6f},{u:.6f}\n" for t, o, u in list(prober.clock_checks))
     # per ICMP target: the reply TTL (hop limit) now, when it changed (= a new route), and
     # the reply markings (TOS byte -> count)
     with open(os.path.join(out_dir, "paths.json"), "w") as f:
         json.dump({t.name: {"ttl": t.ttl, "ttl_changes": t.ttl_changes,
                             "reply_tos": {str(k): v for k, v in t.reply_tos.items()}}
-                   for t in prober.targets if not t.port}, f, indent=1)
+                   for t in prober.targets if is_icmp(t)}, f, indent=1)
 
 
 def _report(prober, tracker, link, iface, full, link_samples, counters_before, out_dir, err_samples,
@@ -3132,9 +3415,9 @@ def _report(prober, tracker, link, iface, full, link_samples, counters_before, o
         if t.extra:
             continue
         if t.rank == RANK_ROUTER:
-            findings += findings_for(series, t.name, link, modes=not t.port)
+            findings += findings_for(series, t.name, link, modes=is_icmp(t))
         elif t.rank == RANK_DEST:
-            findings += findings_for(series, t.name, link, loss=False, modes=not t.port)
+            findings += findings_for(series, t.name, link, loss=False, modes=is_icmp(t))
     # with a clean first hop, Wi-Fi can't be what loses the internet packets
     router = next((stats[t.name] for t in targets if t.rank == RANK_ROUTER
                    and t.name not in tracker.dead), None)
@@ -3235,8 +3518,8 @@ def cmd_summarize(args):
     if not paths:
         sys.exit("No summary.json found (runs made with this version of netdiag write one).")
     head = ("| start | min | setup | probe | first device | ISP first hop | internet ICMP "
-            "| internet TCP: resent / lost | loss starts | timers | tests |")
-    lines = [head, "|" + "---|" * 11]
+            "| internet TCP: resent / lost | internet UDP | loss starts | timers | tests |")
+    lines = [head, "|" + "---|" * 12]
     for p in paths:
         s = json.load(open(p))
         live = [t for t in s["targets"] if not t["silent"] and not t.get("extra")]
@@ -3247,6 +3530,7 @@ def cmd_summarize(args):
         med = lambda ts: f"{statistics.median(t['loss_pct'] for t in ts):.2f}%" if ts else "-"
         dest_icmp = [t for t in icmp if t["rank"] == RANK_DEST]
         dest_tcp = [t for t in live if t["probe"].startswith("tcp") and t["rank"] == RANK_DEST]
+        dest_udp = [t for t in live if t["probe"].startswith("udp") and t["rank"] == RANK_DEST]
         # TCP: loss_pct counts resends too; "resent" (newer runs) says how many of them
         tcp = "-"
         if dest_tcp:
@@ -3257,7 +3541,8 @@ def cmd_summarize(args):
                            for c in s.get("timers") or []) or (
             f"{s['periodic']['period']} s" if s.get("periodic") else "-")
         # tests in short: = no clear difference, ≠ a clear one; direction as down / up
-        short = {"Packet size": "size", "Priority marking": "marking", "IPv4 vs IPv6": "IPv6"}
+        short = {"Packet size": "size", "Priority marking": "marking", "IPv4 vs IPv6": "IPv6",
+                 "Protocol": "UDP"}
         tests = []
         for topic, text in s.get("comparisons") or []:
             if topic in short:
@@ -3273,7 +3558,7 @@ def cmd_summarize(args):
             f"| {time.strftime('%a %Y-%m-%d %H:%M', time.localtime(s['start']))} "
             f"| {(s['end'] - s['start']) / 60:.0f} | {s['setup']}/{s['link']} "
             f"| {s['interval'] * 1000:.0f} ms | {fmt(first)} | {fmt(isp)} | {med(dest_icmp)} "
-            f"| {tcp} | {(v['from'] + ' → ' + v['to']) if v else 'unclear'} "
+            f"| {tcp} | {med(dest_udp)} | {(v['from'] + ' → ' + v['to']) if v else 'unclear'} "
             f"| {timers} | {tests} |")
     out = "\n".join(lines)
     print(out)
@@ -3594,7 +3879,7 @@ def localize(tracker, targets, stats, interval, info=None):
     # where does a latency step first appear?
     order = sorted(targets, key=lambda t: t.rank)
     for t in order:
-        if t.port:
+        if not is_icmp(t):
             continue
         m = stats[t.name].get("modes", [])
         if len(m) > 1:
@@ -3658,6 +3943,9 @@ def build_parser():
                    default=["1.1.1.1", "8.8.8.8", "208.67.222.222", "185.15.58.224"])
     r.add_argument("--no-tcp", dest="tcp", action="store_false",
                    help="don't add TCP handshake probes (port 80/443) to the ONT and internet hosts")
+    r.add_argument("--no-udp", dest="udp", action="store_false",
+                   help="don't add UDP probes (DNS queries to the internet hosts, STUN requests to "
+                        "Google's and Cloudflare's STUN servers)")
     r.add_argument("--no-extra", dest="extra", action="store_false",
                    help="don't add the extra probes (big packets, priority markings, IPv6)")
     r.add_argument("--status-cmd", help="shell command whose output is logged to status.txt "

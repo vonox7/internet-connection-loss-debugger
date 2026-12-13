@@ -9,7 +9,8 @@ needs only the Python 3 that ships with it.
 Instead of pinging one host, `netdiag.py` probes every station on the path **at the same
 moment** — your home router, the first hops of your ISP, and four destinations that a
 typical ISP reaches over different exits (Cloudflare 1.1.1.1, Google 8.8.8.8, OpenDNS
-208.67.222.222, Wikipedia 185.15.58.224; ICMP and TCP handshakes) — 20 times per second. Where the loss rate steps up and stays up for everything
+208.67.222.222, Wikipedia 185.15.58.224; ICMP, TCP handshakes and UDP: DNS queries, plus STUN
+requests to Google's and Cloudflare's STUN servers, like video calls send) — 20 times per second. Where the loss rate steps up and stays up for everything
 behind it is where packets get lost.
 
 ## Quick start
@@ -31,7 +32,7 @@ Privacy & Security → Local Network) to reach the router; the tool warns you if
 ## What you see while it runs
 
 The tool runs full screen (like `top`; your terminal comes back as it was when it ends). A
-startup screen ticks off each preparation step (connection, route, TCP ports, extra probes,
+startup screen ticks off each preparation step (connection, route, TCP ports, UDP servers, extra probes,
 clock), then six views take over, switched with ← / → or `1`–`6` (tabs at the top):
 
 **1 Live** — what's happening right now?
@@ -46,7 +47,8 @@ clock), then six views take over, switched with ← / → or `1`–`6` (tabs at 
 **2 Timeline** — when does it happen?
 - **Loss over time**: per protocol a chart with one column per 10 minutes (coarser on long
   runs, up to 24 h) and the loss per hour: ICMP split into the regular timers found below
-  and the random rest, TCP into resent and lost. Loss that rises and falls with the time of
+  and the random rest, TCP into resent and lost, UDP (what video calls and game streaming
+  use; nothing gets resent) as lost. Loss that rises and falls with the time of
   day (high in the evening, low at 3 am) points to an overloaded network rather than a
   damaged line.
 - **Regular loss intervals**: checks whether losses repeat on a fixed timer (every 1–300 s,
@@ -58,6 +60,8 @@ clock), then six views take over, switched with ← / → or `1`–`6` (tabs at 
 its probes next to the normal ones they're compared with:
 - *direction*: a server that resends a lost reply sooner than macOS resends a lost request
   (Google: ~0.3 s vs ~1 s) shows whether packets get lost on the way to you or from you;
+- *protocol*: ping, TCP handshake and UDP request to the same destination. Different loss
+  means the ISP treats UDP (video calls, game streaming) differently;
 - *packet size*: 1400-byte vs small pings. Bit errors on a line hit big packets more often,
   an overloaded queue drops both alike;
 - *priority marking*: pings marked EF / AF41 / CS1 vs unmarked, to the ISP's first hop;
@@ -69,7 +73,7 @@ morning after a night run.) One chart per topic, in the style of the loss-over-t
 with its series as grouped bars (e.g. small and big packets side by side per time slot),
 and per series the first and the last hour, the lowest and the highest hour, and whether
 start and end differ (with a statistical test for the loss rates). *Trends*: loss per
-destination, TCP resent / lost, latency, direction. *Test trends*: packet size, priority
+destination, TCP resent / lost, UDP per destination, latency, direction. *Test trends*: packet size, priority
 marking, IPv4 vs IPv6, your own traffic, Wi-Fi signal, route changes, measurement quality.
 The report has the same section.
 
@@ -117,7 +121,7 @@ Compare several runs (different times of day) with:
 ```
 
 One row per run: loss at your first device, at the ISP's first hop and on the internet
-(ICMP; TCP split into resent and lost), where the loss starts, the regular timers found and
+(ICMP; TCP split into resent and lost; UDP), where the loss starts, the regular timers found and
 the test results.
 
 Analyze a saved run again with the current version (e.g. after an update of the tool):
@@ -134,7 +138,8 @@ Analyze a saved run again with the current version (e.g. after an update of the 
 ./netdiag.py run --link ethernet   # skip Wi-Fi / Ethernet detection
 ./netdiag.py run --ont 192.168.100.1   # a separate ONT/modem with its own IP before the router
 ./netdiag.py run --hops 8 --hosts 1.1.1.1 9.9.9.9
-./netdiag.py run --no-tcp          # ICMP only
+./netdiag.py run --no-tcp          # without the TCP handshakes
+./netdiag.py run --no-udp          # without the UDP probes (DNS, STUN)
 ./netdiag.py run --no-extra        # without the big / marked / IPv6 extra probes
 ./netdiag.py run --status-cmd 'CMD' # log CMD's output every 5 min (status.txt), e.g. a
                                    # script that reads your ONT's optical values
@@ -165,7 +170,8 @@ equipment is ruled out and the problem is on the line / ISP side.
 
 ## How it works
 
-- Unprivileged ICMP sockets (no sudo) plus non-blocking TCP handshakes; all stations get
+- Unprivileged ICMP sockets (no sudo) plus non-blocking TCP handshakes and UDP requests
+  (a DNS query for a cached name, a STUN binding request); all stations get
   one probe per round at the same moment, so losses on a shared segment line up.
 - Localization like `mtr`, but with a check that two destinations losing in the same round
   happens far more often than chance (real shared loss, not ICMP rate limiting).
