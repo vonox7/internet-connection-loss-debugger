@@ -118,11 +118,14 @@ After Ctrl+C (or `-d SECONDS`) you get per-station statistics and findings, e.g.
 | a later ISP hop               | inside the ISP's network                          |
 | only one intermediate hop     | that hop just rate-limits pings (harmless)        |
 
-Everything is saved in `netdiag-logs/<timestamp>/` (during the run too): `report.txt`,
-`events.txt` / `events.json` (all events), `probes.csv` (every single probe),
-`traceroute.txt`, `traffic.csv` (this Mac's traffic and interface errors per
-second), `quality.csv` (the tool's own delays per minute), `paths.json` (TTL changes and
-reply markings), `run.json` (the setup, written at the start), `summary.json`.
+Everything is saved in `netdiag-logs/<timestamp>/`, every second during the run, so a
+crash, a kill or a dead battery loses at most the last second: `run.json` (the setup, written
+at the start), `probes.jsonl` (every single probe, one line per round), `log.jsonl` (the
+route, this Mac's traffic and interface errors, the tool's own delays, clock checks, TTL
+changes and reply markings, Wi-Fi samples, stream tests, `--status-cmd` output, one record per
+line) and `live.json` (is the run still going). The report adds `report.txt`, `events.txt` /
+`events.json` (all events) and `summary.json`; `./netdiag.py report DIR` writes them again,
+also for a run that was cut off.
 
 Look at a saved run in the same screens as a live one (also from the start screen: pick it
 and press Enter):
@@ -161,7 +164,7 @@ Analyze a saved run again with the current version (e.g. after an update of the 
 ./netdiag.py run --stream-every 61 # fewer stream tests (default every 23 s, 10 s each, ~5 GB/h)
 ./netdiag.py run --no-stream       # without the stream test (it needs: brew install iperf3)
 ./netdiag.py run --no-extra        # without the big / marked / IPv6 extra probes
-./netdiag.py run --status-cmd 'CMD' # log CMD's output every 5 min (status.txt), e.g. a
+./netdiag.py run --status-cmd 'CMD' # log CMD's output every 5 min (log.jsonl), e.g. a
                                    # script that reads your ONT's optical values
 ./netdiag.py analyze ping-log.txt  # analyze a saved `ping` output
 ```

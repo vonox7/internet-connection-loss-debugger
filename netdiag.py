@@ -35,7 +35,6 @@ import atexit
 import bisect
 import concurrent.futures
 import contextlib
-import csv
 import errno
 import glob
 import itertools
@@ -52,6 +51,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -66,8 +66,20 @@ IPV6_HOPLIMIT, IPV6_TCLASS = getattr(socket, "IPV6_HOPLIMIT", 47), getattr(socke
 
 # Path order of targets. Traced hop N gets rank RANK_HOP + N.
 RANK_ROUTER, RANK_ONT, RANK_HOP, RANK_DEST = 0, 1, 10, 100
-# the format of a run's folder; `view` and `report` read runs of this version only
-RUN_VERSION = 2
+# the format of a run's folder; `view` and `report` read runs of this version only.
+# Version 3 (since 2026-12-13): the raw data is append-only JSON Lines, written about every
+# second during the run, so a crash, a kill or a dead battery loses at most the last second:
+#   run.json      what the run is (targets in probe order, setup, interval), written at the start
+#   probes.jsonl  one line per probe round: {"n": round, "t": wall send time,
+#                 "rtt": [per target in run.json order: ms | null (lost) | {"resent": ms}]}
+#   log.jsonl     everything else, one record per line with a "type" (see RunLog)
+#   live.json     rewritten every second while the run goes: {"pid", "updated", "rounds",
+#                 "state": "running" | "finished"}
+# Readers skip a cut-off last line, ignore record types and fields they don't know, and
+# give missing fields a default: new data is added as new fields or types, never by
+# changing what an existing one means. Analysis output (summary.json, events.json,
+# events.txt, report.txt) is derived: `report` writes it again.
+RUN_VERSION = 3
 # A TCP probe answered only after a resend (by the server or by macOS): a packet was lost,
 # but TCP recovered it. Stored in Target.rtt next to float (answered) and None (lost).
 RESENT = "resent"
@@ -667,31 +679,9 @@ def stream_window(r):
     return (r["start"], r["end"] + 0.3, stream_key(r))
 
 
-def save_stream(out_dir, r):
-    """Append one stream test to stream.csv."""
-    path = os.path.join(out_dir, "stream.csv")
-    new = not os.path.exists(path)
-    with open(path, "a") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(STREAM_FIELDS)
-        w.writerow(["" if r[k] is None else round(r[k], 4) if isinstance(r[k], float) else r[k]
-                    for k in STREAM_FIELDS])
-
-
-def load_stream(folder):
-    """The stream tests of a saved run ([] for runs without, e.g. older ones)."""
-    out = []
-    with contextlib.suppress(OSError, ValueError, StopIteration):
-        with open(os.path.join(folder, "stream.csv")) as f:
-            for row in csv.DictReader(f):
-                r = {}
-                for k in STREAM_FIELDS:
-                    v = row.get(k) or ""
-                    r[k] = v if k in ("server", "addr", "error", "dir") else (float(v) if v else None)
-                r["dir"] = r["dir"] or "down"
-                out.append(r)
-    return out
+def stream_record(r):
+    """A stream test as saved in log.jsonl."""
+    return {k: round(r[k], 4) if isinstance(r[k], float) else r[k] for k in STREAM_FIELDS}
 
 
 def udp_answers(addr, port, tries=3, timeout=1.0):
@@ -900,9 +890,9 @@ while true {
 """
 
 
-def start_link_sampler(every, out_dir, samples):
+def start_link_sampler(every, samples):
     """Stream scan-free link stats into `samples`. Returns the Popen or None."""
-    path = os.path.join(out_dir, "sampler.swift")
+    path = os.path.join(tempfile.gettempdir(), f"netdiag-sampler-{os.getpid()}.swift")
     with open(path, "w") as f:
         f.write(SAMPLER_SWIFT)
     try:
@@ -3211,7 +3201,7 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
                          f"worst read delay {max(r[2] for r in q):.0f} ms, "
                          f"{sum(r[3] for r in q)} replies read too late")
         if prober.status_runs:
-            lines.append(f"  --status-cmd ran {prober.status_runs}× (status.txt)")
+            lines.append(f"  --status-cmd ran {prober.status_runs}× (log.jsonl)")
         lines.append(f"  everything is logged to {tracker.out_dir}/ during the run")
         cache = getattr(tracker, "_raw", None)
         if not cache or time.time() - cache[0] >= 10 or cache[1] != cols:
@@ -3341,12 +3331,12 @@ def cmd_run(args):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out_dir = os.path.join(args.out, stamp)
     os.makedirs(out_dir, exist_ok=True)
+    log = RunLog(out_dir)
 
     # one traceroute finds the routers on the way (the ISP's first hops) to probe
     su.step(f"Tracing the route to {args.hosts[0]}, to find the ISP's routers")
     raw, hops = trace_hops(args.hosts[0], 20)
-    with open(os.path.join(out_dir, "traceroute.txt"), "w") as f:
-        f.write(f"== {args.hosts[0]}\n{raw}\n")
+    log.rec("traceroute", t=time.time(), dest=args.hosts[0], text=raw)
     # in direct mode the gateway is hop 1 and is the ISP's first router, so probe it too
     skip = (ont, *args.hosts) if direct else (gw, ont, *args.hosts)
     first_isp = 1 if direct else 2
@@ -3483,25 +3473,25 @@ def cmd_run(args):
     def run_status():
         # a command of the user's (e.g. reading the ONT's optical values), logged regularly
         while True:
-            now = time.strftime("%H:%M:%S")
+            now = time.time()
             try:
                 out = subprocess.run(args.status_cmd, shell=True, capture_output=True, text=True,
                                      timeout=60)
                 text = out.stdout + out.stderr
             except subprocess.TimeoutExpired:
                 text = "(timed out after 60 s)\n"
-            with open(os.path.join(out_dir, "status.txt"), "a") as f:
-                f.write(f"== {now}\n{text}\n")
+            log.rec("status", t=now, text=text)
             prober.status_runs += 1
             if prober.stop.wait(args.status_every):
                 break
     if link == "wifi":
-        sampler = start_link_sampler(2.0, out_dir, link_samples)
+        sampler = start_link_sampler(2.0, link_samples)
 
     # hand the interpreter lock over every 1 ms (default 5 ms), so the analysis threads
     # don't delay the probe threads' timestamps
     sys.setswitchinterval(0.001)
     prober = Prober(targets, args.interval)
+    prober.log, prober.link_samples = log, link_samples
     tracker = EventTracker(prober, link_label)
     tracker.out_dir = out_dir
     started = time.time()
@@ -3535,12 +3525,16 @@ def cmd_run(args):
             with prober.lock:      # before the load starts: these rounds are marked
                 prober.stream_windows.append((now, now + args.stream_secs + 25,
                                               f"{direction} {mbps:g} Mbit/s"))
+            # on disk right away: if the run stops during the test, these rounds still count
+            # as loaded
+            log.rec("stream_start", t=now, until=now + args.stream_secs + 25,
+                    load=f"{direction} {mbps:g} Mbit/s")
             r, k = stream_test(servers, mbps, args.stream_secs, k, direction)
             with prober.lock:      # the window as it really was
                 prober.stream_windows[-1] = stream_window(r)
             prober.stream.append(r)
             prober.stream_now = None
-            save_stream(out_dir, r)
+            log.rec("stream", **stream_record(r))
             # the next free slot of the grid (a slow test skips one)
             i = max(i + 1, math.ceil((time.time() - t0) / args.stream_every))
     if stream:
@@ -3554,7 +3548,8 @@ def cmd_run(args):
             term = termios.tcgetattr(sys.stdin)
             ttymode.setcbreak(sys.stdin)
             threading.Thread(target=read_keys, args=(tracker, prober.stop), daemon=True).start()
-    last_plain = last_save = 0
+    last_plain = last_save = last_slow = 0
+    reason = "user"
     try:
         while True:
             time.sleep(0.1 if tty else 0.5)
@@ -3567,13 +3562,19 @@ def cmd_run(args):
                 print(f"{time.time() - started:6.0f}s  " + "  ".join(
                     f"{t.name}={sum(1 for v in t.rtt[:d] if v is None)}/{d}" for t in targets),
                     flush=True)
-            if time.time() - last_save >= 10:
+            if time.time() - last_save >= 1:
                 last_save = time.time()
+                slow = last_save - last_slow >= 10
+                if slow:
+                    last_slow = last_save
                 save_probes(prober, tracker.done, out_dir)
-                save_logs(prober, out_dir)
+                save_logs(prober, slow=slow)
+                write_live(out_dir, prober, tracker.done, "running")
             if args.duration and time.time() - started >= args.duration:
+                reason = "duration"
                 break
             if prober.slept:
+                reason = "sleep"
                 break
     except KeyboardInterrupt:
         if tty:     # right away: the dashboard makes way for what happens now
@@ -3603,6 +3604,8 @@ def cmd_run(args):
         sampler.terminate()
     tracker.update()
     if prober.slept:
+        log.rec("sleep", asleep=prober.slept[0], awake=prober.slept[1], keep=prober.keep)
+    if prober.slept:
         asleep, awake = prober.slept
         print(f"\nThe Mac was asleep from {time.strftime('%H:%M:%S', time.localtime(asleep))} "
               f"to {time.strftime('%H:%M:%S', time.localtime(awake))}, so the test stopped "
@@ -3618,7 +3621,15 @@ def cmd_run(args):
             full = wifi_snapshot(iface)
         else:
             full = {"awdl_up": awdl_up(), "scan_skipped": router.name if router else "router"}
+    if full:
+        log.rec("wifi_scan", scan=full)
     check_clock()       # again at the end: did the Mac's clock stay right?
+    # the raw data is complete from here on; the report is derived from it
+    save_probes(prober, tracker.done, out_dir)
+    save_logs(prober, final=True)
+    log.rec("end", t=time.time(), reason=reason)
+    log.flush()
+    write_live(out_dir, prober, tracker.done, "finished")
     report(prober, tracker, link, iface, full, link_samples, counters_before, out_dir, err_samples,
            setup)
 
@@ -3641,40 +3652,118 @@ def report(prober, tracker, link, iface, full, link_samples, counters_before, ou
            setup="router"):
     """Print the report, keep a copy in report.txt and write summary.json."""
     info = {}
-    with open(os.path.join(out_dir, "report.txt"), "w") as f, \
-            contextlib.redirect_stdout(Tee(sys.stdout, f)):
+    path = os.path.join(out_dir, "report.txt")
+    with open(path + ".tmp", "w") as f, contextlib.redirect_stdout(Tee(sys.stdout, f)):
         stats = _report(prober, tracker, link, iface, full, link_samples, counters_before,
                         out_dir, err_samples, info)
         if stats:
             write_summaries(prober, tracker, stats, info, link, setup, out_dir)
+    os.replace(path + ".tmp", path)
+
+
+def atomic_write(path, text):
+    """Replace a file in one step: a reader sees the old or the new one, never half of it."""
+    with open(path + ".tmp", "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def jsonl(obj):
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+def jsonl_lines(path):
+    """The complete lines of a JSON Lines file (without one cut off by a crash)."""
+    with open(path) as f:
+        lines = f.readlines()
+    if lines and not lines[-1].endswith("\n"):
+        lines.pop()
+    return [l for l in lines if l.strip()]
+
+
+def read_jsonl(path, lines=None):
+    """The records of a JSON Lines file; a line cut off by a crash (the last one) is skipped."""
+    if lines is None:
+        lines = jsonl_lines(path)
+    try:       # all at once: much faster than line by line
+        return json.loads("[" + ",".join(lines) + "]")
+    except ValueError:
+        out = []
+        for l in lines:
+            with contextlib.suppress(ValueError):
+                out.append(json.loads(l))
+        return out
+
+
+class RunLog:
+    """log.jsonl: everything of a run besides the probes, one record per line, appended as it
+    happens (from several threads). Record types:
+      traceroute  {t, dest, text}                 the route found at the start
+      traffic     {t, bytes_in, bytes_out, input_errors}   this Mac's counters, every second
+      quality     {minute, send_ms, read_ms, misread}      worst delays per minute (last wins)
+      clock       {t, offset_s, uncertainty_s}    the Mac's clock against time.apple.com
+      misread     {t}                             a reply in time but read too late (send time)
+      ttl         {target, t, ttl}                reply TTL: t null = the first, else a change
+      tos         {target, counts}                reply TOS byte -> count (last wins)
+      wifi        {t, rssi, noise, rate, channel} Wi-Fi link sample
+      wifi_scan   {scan}                          the scan after the run
+      stream_start {t, until, load}               a stream test starts (until = latest end)
+      stream      {STREAM_FIELDS}                 the stream test's result
+      status      {t, text}                       output of --status-cmd
+      sleep       {asleep, awake, keep}           the Mac slept: rounds from `keep` on are void
+      end         {t, reason}                     the run stopped (user, duration, sleep)"""
+
+    def __init__(self, out_dir):
+        self.f = open(os.path.join(out_dir, "log.jsonl"), "a")
+        self.lock = threading.Lock()
+
+    def rec(self, kind, **fields):
+        line = jsonl({"type": kind, **fields})
+        with self.lock:
+            self.f.write(line)
+
+    def flush(self):
+        with self.lock:
+            self.f.flush()
+
+
+def write_live(out_dir, prober, rounds, state):
+    """live.json: is the run still going (rewritten every second)."""
+    atomic_write(os.path.join(out_dir, "live.json"), json.dumps(
+        {"pid": os.getpid(), "updated": round(time.time(), 3), "rounds": rounds, "state": state}))
+
+
+def probe_line(prober, n):
+    def val(t):
+        v = t.rtt[n]
+        if isinstance(v, float):
+            return f"{v:.3f}"
+        if v is RESENT:
+            return f'{{"resent":{t.resend_ms.get(n, 0):.0f}}}'
+        return "null"
+    return f'{{"n":{n},"t":{prober.send_t[n]:.4f},"rtt":[' + ",".join(map(val, prober.targets)) + "]}\n"
 
 
 def save_probes(prober, upto, out_dir):
-    """Append the finished rounds to probes.csv (during the run too, so a crash, a kill or
-    a dead battery doesn't lose the night's data)."""
+    """Append the finished rounds to probes.jsonl (every second during the run, so a crash, a
+    kill or a dead battery doesn't lose the night's data)."""
     start = getattr(prober, "saved", 0)
-    with open(os.path.join(out_dir, "probes.csv"), "a" if start else "w") as f:
-        if not start:
-            f.write("round,send_time," + ",".join(t.name for t in prober.targets) + "\n")
-        for n in range(start, upto):
-            f.write(f"{n},{prober.send_t[n]:.4f}," + ",".join(
-                f"{t.rtt[n]:.3f}" if isinstance(t.rtt[n], float) else
-                f"{RESENT}:{t.resend_ms.get(n, 0):.0f}" if t.rtt[n] is RESENT else ""
-                for t in prober.targets)
-                    + "\n")
-    prober.saved = max(start, upto)
+    if upto <= start:
+        return
+    with open(os.path.join(out_dir, "probes.jsonl"), "a") as f:
+        f.write("".join(probe_line(prober, n) for n in range(start, upto)))
+    prober.saved = upto
 
 
-# run.json of older versions has no "udp" (Target's default applies)
 TARGET_FIELDS = ("name", "addr", "rank", "hop", "port", "size", "tos", "v6", "extra", "label", "udp")
 
 
 def write_run_json(out_dir, targets, info):
     """run.json, written at the start: what the run is, so it can be read back (`view`,
     `report`) even if it never got to write its report."""
-    with open(os.path.join(out_dir, "run.json"), "w") as f:
-        json.dump({"version": RUN_VERSION, **info,
-                   "targets": [{k: getattr(t, k) for k in TARGET_FIELDS} for t in targets]}, f, indent=1)
+    atomic_write(os.path.join(out_dir, "run.json"), json.dumps(
+        {"version": RUN_VERSION, **info,
+         "targets": [{k: getattr(t, k) for k in TARGET_FIELDS} for t in targets]}, indent=1))
 
 
 def read_run_json(folder):
@@ -3702,68 +3791,81 @@ class Replay:
         self.summary = json.load(open(path)) if os.path.exists(path) else {}
         self.targets = [Target(**{k: d[k] for k in TARGET_FIELDS if k in d}) for d in run["targets"]]
         by = {t.name: t for t in self.targets}
-        path = os.path.join(folder, "probes.csv")
-        size, read = max(1, os.path.getsize(path)), 0
-        with open(path) as f:
-            def counted():
-                nonlocal read
-                for line in f:
-                    read += len(line)
-                    yield line
-            r = csv.reader(counted())
-            cols = [by[n] for n in next(r)[2:]]
-            self.send_t = []
-            for row in r:
-                if len(row) != len(cols) + 2:      # cut off by a crash
-                    break
-                n = len(self.send_t)
-                if progress and n % 5000 == 0:
-                    progress(read / size, "reading the probes")
-                self.send_t.append(float(row[1]))
-                for t, v in zip(cols, row[2:]):
-                    if not v:
-                        t.rtt.append(None)
-                    elif v.startswith(RESENT):
-                        t.rtt.append(RESENT)
-                        t.resend_ms[n] = float(v.split(":")[1])
-                    else:
-                        t.rtt.append(float(v))
-        if len(self.send_t) < 2:
+        if progress:
+            progress(0.0, "reading the probes")
+        lines = jsonl_lines(os.path.join(folder, "probes.jsonl"))
+        # rows with a TCP probe answered only after a resend ({"resent": ms}); the rest
+        # holds numbers and nulls only
+        resent = [n for n, l in enumerate(lines) if "{" in l[1:]]
+        rows = read_jsonl(None, lines)
+        del lines
+        if progress:
+            progress(0.6, "reading the probes")
+        log = []
+        with contextlib.suppress(OSError):
+            log = read_jsonl(os.path.join(folder, "log.jsonl"))
+        sleep = next((r for r in log if r.get("type") == "sleep"), None)
+        if sleep and sleep.get("keep") is not None:
+            rows = rows[:sleep["keep"]]     # rounds around the sleep are void
+        if len(rows) < 2:
             sys.exit(f"{folder}: not enough probe rounds to analyze")
+        self.send_t = [r["t"] for r in rows]
+        cols = list(zip(*(r["rtt"] for r in rows)))
+        if len(cols) != len(self.targets):
+            sys.exit(f"{folder}: probes.jsonl has {len(cols)} targets, run.json {len(self.targets)}")
+        for t, col in zip(self.targets, cols):
+            t.rtt = list(col)
+        del cols
+        for n in resent:
+            if n >= len(rows):
+                break
+            for t in self.targets:
+                v = t.rtt[n]
+                if type(v) is dict:
+                    t.rtt[n] = RESENT
+                    t.resend_ms[n] = float(v.get("resent", 0))
         self.interval = run["interval"]
-        self.slept = self.summary.get("slept")
-        self.misread = [0] * self.summary.get("misread", 0)
+        self.slept = (sleep["asleep"], sleep["awake"]) if sleep else None
         self.argv = run.get("argv")
-        self.clock_checks = self.summary.get("clock") or run.get("clock") or []
-        with contextlib.suppress(OSError, ValueError):     # a run that never wrote its summary
-            with open(os.path.join(folder, "clock.csv")) as f:
-                next(f)
-                checks = [tuple(float(x) for x in line.split(",")) for line in f if line.strip()]
-            if len(checks) > len(self.clock_checks):
-                self.clock_checks = checks
-        self.traffic, self.quality = [], []
-        with contextlib.suppress(OSError, ValueError):
-            with open(os.path.join(folder, "traffic.csv")) as f:
-                next(f)
-                self.traffic = [tuple(float(x) for x in line.split(",")) for line in f if line.strip()]
-        with contextlib.suppress(OSError, ValueError):
-            with open(os.path.join(folder, "quality.csv")) as f:
-                next(f)
-                self.quality = [[float(m), float(a), float(b), int(c)] for m, a, b, c in
-                                (line.strip().split(",") for line in f if line.strip())]
-        with contextlib.suppress(OSError, ValueError):
-            for name, d in json.load(open(os.path.join(folder, "paths.json"))).items():
-                if name in by:
-                    t = by[name]
-                    t.ttl, t.ttl_changes = d["ttl"], [tuple(x) for x in d["ttl_changes"]]
-                    t.reply_tos = Counter({int(k): v for k, v in d["reply_tos"].items()})
-        self.stream = load_stream(folder)
-        self.stream_windows = [stream_window(r) for r in self.stream]
+        self.clock_checks, self.traffic, self.misread, self.stream = [], [], [], []
+        self.stream_windows, self.wifi_samples, self.wifi_scan, self.status_runs = [], [], None, 0
+        quality, starting = {}, None
+        for r in log:
+            kind = r.get("type")
+            if kind == "traffic":
+                self.traffic.append((r["t"], r["bytes_in"], r["bytes_out"], r["input_errors"]))
+            elif kind == "clock":
+                self.clock_checks.append((r["t"], r["offset_s"], r["uncertainty_s"]))
+            elif kind == "quality":
+                quality[r["minute"]] = [r["minute"], r["send_ms"], r["read_ms"], r["misread"]]
+            elif kind == "misread":
+                self.misread.append(r["t"])
+            elif kind == "ttl" and r["target"] in by:
+                t = by[r["target"]]
+                if r["t"] is not None:
+                    t.ttl_changes.append((r["t"], r["ttl"]))
+                if r["ttl"] is not None:
+                    t.ttl = r["ttl"]
+            elif kind == "tos" and r["target"] in by:
+                by[r["target"]].reply_tos = Counter({int(k): v for k, v in r["counts"].items()})
+            elif kind == "wifi":
+                self.wifi_samples.append({k: v for k, v in r.items() if k != "type"})
+            elif kind == "wifi_scan":
+                self.wifi_scan = r["scan"]
+            elif kind == "stream_start":
+                starting = r
+            elif kind == "stream":
+                st = {k: r.get(k) for k in STREAM_FIELDS}
+                st["dir"] = st["dir"] or "down"
+                self.stream.append(st)
+                self.stream_windows.append(stream_window(st))
+                starting = None
+            elif kind == "status":
+                self.status_runs += 1
+        if starting:      # the run stopped during a stream test: its rounds felt the load
+            self.stream_windows.append((starting["t"], starting["until"], starting["load"]))
+        self.quality = [quality[m] for m in sorted(quality)]
         self.stream_now = None
-        self.wifi_scan, self.wifi_samples = None, []
-        with contextlib.suppress(OSError, ValueError):
-            w = json.load(open(os.path.join(folder, "wifi.json")))
-            self.wifi_scan, self.wifi_samples = w.get("scan"), w.get("samples", [])
         per_round = sum(map(probe_bytes, self.targets))
         self.probe_kbps = per_round * 8 / 1000 / self.interval
 
@@ -3871,6 +3973,21 @@ router, the ISP's routers and four internet destinations at the same moment.
   ./netdiag.py run -h           all options"""
 
 
+def run_state(folder):
+    """"running" (live.json fresh and its process alive), "finished", or "cut off"."""
+    try:
+        live = json.load(open(os.path.join(folder, "live.json")))
+    except (OSError, ValueError):
+        return "cut off"
+    if live.get("state") == "finished":
+        return "finished"
+    alive = False
+    with contextlib.suppress(OSError, TypeError):
+        os.kill(live["pid"], 0)
+        alive = True
+    return "running" if alive and time.time() - live.get("updated", 0) < 5 else "cut off"
+
+
 def run_rows(out):
     """The saved runs of this version, newest first: (folder, start, seconds, run, summary)."""
     rows = []
@@ -3880,15 +3997,20 @@ def run_rows(out):
             continue
         path = os.path.join(folder, "summary.json")
         summary = json.load(open(path)) if os.path.exists(path) else None
-        if summary:
+        state = run_state(folder)
+        if summary and state != "running":
             span = summary["end"] - summary["start"]
-        else:          # stopped without a report (a crash, the Mac's battery): the last round
+        else:          # running, or stopped without a report (a crash, the Mac's battery)
             span = 0
-            with contextlib.suppress(OSError, ValueError, IndexError):
-                with open(os.path.join(folder, "probes.csv"), "rb") as f:
-                    f.seek(max(0, os.path.getsize(f.name) - 4096))
-                    span = float(f.read().decode(errors="replace").strip().splitlines()[-1].split(",")[1]) - run["start"]
-        rows.append((folder, run["start"], span, run, summary))
+            with contextlib.suppress(OSError, ValueError, IndexError, KeyError):
+                with open(os.path.join(folder, "probes.jsonl"), "rb") as f:
+                    f.seek(max(0, os.path.getsize(f.name) - 8192))
+                    lines = f.read().decode(errors="replace").split("\n")
+                last = next(json.loads(l) for l in reversed(lines[1:-1]) if l.strip())
+                span = last["t"] - run["start"]
+        if state == "running":
+            summary = None      # from a `report` while it runs: not this run's end
+        rows.append((folder, run["start"], span, {**run, "state": state}, summary))
     return rows
 
 
@@ -3910,7 +4032,8 @@ def home_lines(rows, sel, cols, term_rows):
             isp = [t["loss_pct"] for t in summary["targets"]
                    if t["rank"] > RANK_ONT and not t.get("extra") and t["probe"] == "icmp" and not t["silent"]]
             loss = f"{statistics.median(isp):.2f}%" if isp else "-"
-        status = ("stopped by sleep" if summary and summary.get("slept") else "report written"
+        status = ("running" if run["state"] == "running" else "stopped by sleep"
+                  if summary and summary.get("slept") else "report written"
                   if summary else "no report (cut off)")
         line = (f"{time.strftime('%a %d.%m. %H:%M', time.localtime(start)):<20}{fmt_span(span):>12}   "
                 f"{run['link_label'] + ' · ' + run['setup']:<26}{run['interval'] * 1000:>6.0f} ms"
@@ -3973,28 +4096,51 @@ def cmd_report(args):
            setup)
 
 
-def save_logs(prober, out_dir):
-    """The side logs: own traffic per second (appended), measurement quality per minute,
-    route changes (TTL of the replies, traceroutes) and reply markings (rewritten)."""
-    start = getattr(prober, "saved_traffic", 0)
-    rows = prober.traffic[start:]
-    with open(os.path.join(out_dir, "traffic.csv"), "a" if start else "w") as f:
-        if not start:
-            f.write("time,bytes_in,bytes_out,input_errors\n")
-        f.writelines(f"{t:.1f},{i},{o},{e}\n" for t, i, o, e in rows)
-    prober.saved_traffic = start + len(rows)
-    with open(os.path.join(out_dir, "quality.csv"), "w") as f:
-        f.write("minute,worst_send_delay_ms,worst_read_delay_ms,replies_read_too_late\n")
-        f.writelines(f"{m:.0f},{a:.1f},{b:.1f},{c}\n" for m, a, b, c in list(prober.quality))
-    with open(os.path.join(out_dir, "clock.csv"), "w") as f:
-        f.write("time,offset_s,uncertainty_s\n")
-        f.writelines(f"{t:.1f},{o:.6f},{u:.6f}\n" for t, o, u in list(prober.clock_checks))
-    # per ICMP target: the reply TTL (hop limit) now, when it changed (= a new route), and
-    # the reply markings (TOS byte -> count)
-    with open(os.path.join(out_dir, "paths.json"), "w") as f:
-        json.dump({t.name: {"ttl": t.ttl, "ttl_changes": t.ttl_changes,
-                            "reply_tos": {str(k): v for k, v in t.reply_tos.items()}}
-                   for t in prober.targets if is_icmp(t)}, f, indent=1)
+def save_logs(prober, slow=False, final=False):
+    """Append what's new of the side logs to log.jsonl: this Mac's traffic, the clock checks,
+    misread replies, Wi-Fi samples, route (TTL) changes; the measurement quality of finished
+    minutes (with slow / final: also the running one) and the reply markings (final, or
+    every minute)."""
+    log = prober.log
+    saved = prober.__dict__.setdefault("log_saved", {"traffic": 0, "clock": 0, "misread": 0,
+                                                     "wifi": 0, "quality": {}, "ttl": {},
+                                                     "tos": {}, "tos_at": 0})
+    for key, rows, make in (
+            ("traffic", prober.traffic, lambda r: dict(t=round(r[0], 1), bytes_in=r[1],
+                                                         bytes_out=r[2], input_errors=r[3])),
+            ("clock", prober.clock_checks, lambda r: dict(t=round(r[0], 1), offset_s=round(r[1], 6),
+                                                          uncertainty_s=round(r[2], 6))),
+            ("misread", prober.misread, lambda r: dict(t=round(r, 4))),
+            ("wifi", getattr(prober, "link_samples", []), lambda r: r)):
+        n = len(rows)
+        for r in rows[saved[key]:n]:
+            log.rec(key, **make(r))
+        saved[key] = n
+    now_minute = time.time() // 60 * 60
+    for m, a, b, c in [tuple(q) for q in list(prober.quality)]:
+        if (m < now_minute or slow or final) and saved["quality"].get(m) != (a, b, c):
+            saved["quality"][m] = (a, b, c)
+            log.rec("quality", minute=m, send_ms=round(a, 1), read_ms=round(b, 1), misread=c)
+    for t in prober.targets:
+        if not is_icmp(t):
+            continue
+        first, n = saved["ttl"].get(t.name, (False, 0))
+        changes = list(t.ttl_changes)
+        if not first and t.ttl is not None:
+            # the first TTL seen; unknown if it already changed since
+            log.rec("ttl", target=t.name, t=None, ttl=None if changes else t.ttl)
+            first = True
+        for w, ttl in changes[n:]:
+            log.rec("ttl", target=t.name, t=round(w, 4), ttl=ttl)
+        saved["ttl"][t.name] = (first, len(changes))
+    if final or time.time() - saved["tos_at"] >= 60:
+        saved["tos_at"] = time.time()
+        for t in prober.targets:
+            counts = {str(k): v for k, v in dict(t.reply_tos).items()}
+            if is_icmp(t) and counts and saved["tos"].get(t.name) != counts:
+                saved["tos"][t.name] = counts
+                log.rec("tos", target=t.name, counts=counts)
+    log.flush()
 
 
 def _report(prober, tracker, link, iface, full, link_samples, counters_before, out_dir, err_samples,
@@ -4007,14 +4153,8 @@ def _report(prober, tracker, link, iface, full, link_samples, counters_before, o
         return None
 
     replay = getattr(prober, "replay", False)
-    if not replay:         # a replay keeps the raw data as it is
-        save_probes(prober, done, out_dir)
-        save_logs(prober, out_dir)
-    with open(os.path.join(out_dir, "events.json"), "w") as f:
-        json.dump([{**e, "targets": sorted(e["targets"])} for e in tracker.events], f, indent=1)
-    if link_samples or full:
-        with open(os.path.join(out_dir, "wifi.json"), "w") as f:
-            json.dump({"scan": full, "samples": link_samples}, f, indent=1)
+    atomic_write(os.path.join(out_dir, "events.json"), json.dumps(
+        [{**e, "targets": sorted(e["targets"])} for e in tracker.events], indent=1))
 
     dur = prober.send_t[done - 1] - prober.send_t[0]
     print(f"\nRan {dur / 60:.1f} min, {done} probe rounds every {prober.interval * 1000:.0f} ms. "
@@ -4061,10 +4201,10 @@ def _report(prober, tracker, link, iface, full, link_samples, counters_before, o
     info["timers"] = [{"period": c["period"], "phase": round(c["phase"], 3), "hits": c["hits"],
                        "cycles": c["cycles"]} for c in timers if significance(c) == 2]
     tracker.timers = [c for c in timers if significance(c) == 2]
-    with open(os.path.join(out_dir, "events.txt"), "w") as f:     # losses at a timer tagged
-        f.write("time        type    lasted  targets\n")
-        f.writelines(event_line(e, prober.interval, False, tracker.timers) + "\n"
-                     for e in tracker.events)
+    atomic_write(os.path.join(out_dir, "events.txt"),      # losses at a timer tagged
+                 "time        type    lasted  targets\n" + "".join(
+                     event_line(e, prober.interval, False, tracker.timers) + "\n"
+                     for e in tracker.events))
     print("\n── Loss over time " + "─" * 44)
     for line in loss_over_time(tracker.isp_loss, first, last, prober.interval, timers, 80, False,
                                False, windows=prober.stream_windows):
@@ -4159,8 +4299,7 @@ def write_summaries(prober, tracker, stats, info, link, setup, out_dir):
                             "late80": sum(c[3] for c in tracker.rt.values()),
                             "gaps": {str(k): v for k, v in sorted(tracker.gaps.items())}},
                "argv": getattr(prober, "argv", None) or sys.argv[1:]}
-    with open(os.path.join(out_dir, "summary.json"), "w") as f:
-        json.dump(summary, f, indent=1)
+    atomic_write(os.path.join(out_dir, "summary.json"), json.dumps(summary, indent=1))
 
 
 def cmd_summarize(args):
@@ -4637,7 +4776,7 @@ def build_parser():
                    "(default: a list of public ones)")
     r.add_argument("--no-extra", dest="extra", action="store_false",
                    help="don't add the extra probes (big packets, priority markings, IPv6)")
-    r.add_argument("--status-cmd", help="shell command whose output is logged to status.txt "
+    r.add_argument("--status-cmd", help="shell command whose output is logged to log.jsonl "
                    "regularly, e.g. one that reads the ONT's optical values")
     r.add_argument("--status-every", type=int, default=300, help="seconds between --status-cmd runs")
     r.add_argument("--out", default="netdiag-logs")
