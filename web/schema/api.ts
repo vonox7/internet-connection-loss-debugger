@@ -1,6 +1,7 @@
 // What the server's API sends to the browser.
 
-import type { RunJson, StreamFields, SummaryJson } from "./files.ts";
+import type { EventJson, RunJson, StreamFields, SummaryJson } from "./files.ts";
+import type { RunDetails } from "../analysis/details.ts";
 import type { Series } from "../analysis/bins.ts";
 
 export type { Series };
@@ -50,7 +51,7 @@ export interface RunMeta {
   targets: TargetInfo[];
   /** the analysis (analysis/summary.ts, as `report` does it); null until it's done.
    *  live: of a running run, the results so far (redone every 15 s), over `rounds` rounds */
-  report: ({ live: boolean; rounds: number }
+  report: ({ live: boolean; rounds: number; at: number }
     & Pick<SummaryJson, "verdict" | "comparisons" | "realtime" | "timers" | "slept" | "misread" | "targets">) | null;
   /** loss events per segment */
   events: { loss: Record<string, number>; spike: number } | null;
@@ -60,3 +61,7 @@ export interface RunMeta {
   sleep: { asleep: number; awake: number } | null;
   traceroute: string | null;
 }
+
+/** /api/runs/:id/details: what the tabs beyond the overview show (from the same analysis as
+ *  the meta's report: `at` tells which) */
+export type RunDetailsResponse = RunDetails & { at: number; live: boolean; rounds: number; events: EventJson[] };

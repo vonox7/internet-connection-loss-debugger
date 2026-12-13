@@ -6,8 +6,37 @@ import { StateBadge } from "./RunList.tsx";
 import { clock, ms, pct, span, startTime } from "./format.ts";
 import { Timeline } from "./Timeline.tsx";
 import { type View, useLive } from "./live.ts";
+import { useDetails } from "./details.ts";
+import { ProbesTab } from "./ProbesTab.tsx";
+import { LoadTab, TestsTab } from "./TopicTabs.tsx";
+import { TrendsTab } from "./TrendsTab.tsx";
+import { RawTab } from "./RawTab.tsx";
 
 const RANK_ONT = 1, RANK_HOP = 10, RANK_DEST = 100;
+
+const TABS = [["overview", "Overview"], ["probes", "Probes"], ["tests", "Tests"], ["load", "Load"], ["trends", "Trends"], ["raw", "Raw"]] as const;
+type Tab = (typeof TABS)[number][0];
+
+/** the tab, kept in the URL (?tab=…) so a reload or a shared link opens it */
+function useTab(): [Tab, (t: Tab) => void] {
+  const read = (): Tab => {
+    const t = new URLSearchParams(location.search).get("tab");
+    return (TABS.find(([k]) => k === t)?.[0]) ?? "overview";
+  };
+  const [tab, set] = useState<Tab>(read);
+  useEffect(() => {
+    const on = () => set(read());
+    addEventListener("popstate", on);
+    return () => removeEventListener("popstate", on);
+  }, []);
+  return [tab, (t) => {
+    const u = new URL(location.href);
+    if (t === "overview") u.searchParams.delete("tab");
+    else u.searchParams.set("tab", t);
+    history.replaceState(null, "", u);
+    set(t);
+  }];
+}
 
 export function RunPage({ id }: { id: string }) {
   const [first, setFirst] = useState<RunMeta | null>(null);
@@ -18,6 +47,8 @@ export function RunPage({ id }: { id: string }) {
   // a run without 2 rounds yet has no charts: its updates come at a default width
   const live = useLive(id, view, bins || (first && first.rounds < 2 ? 1000 : 0));
   const meta = live.meta ?? first;
+  const [tab, setTab] = useTab();
+  const det = useDetails(id, meta?.report?.at, tab !== "overview");
 
   useEffect(() => {
     const ac = new AbortController();
@@ -53,8 +84,24 @@ export function RunPage({ id }: { id: string }) {
       </header>
       <main>
         {error && <div className="note">Can't read this run: {error}</div>}
-        {meta && <Overview meta={meta} series={live.series} />}
-        {meta && meta.rounds >= 2 && (
+        {meta && (
+          <nav className="tabs">
+            {TABS.map(([k, label]) => (
+              <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{label}</button>
+            ))}
+          </nav>
+        )}
+        {meta && tab !== "overview" && (
+          !meta.report || !det.details
+            ? <p className="muted">{det.error ? `Can't read the analysis: ${det.error}` : "Analyzing…"}</p>
+            : tab === "probes" ? <ProbesTab meta={meta} details={det.details} />
+            : tab === "tests" ? <TestsTab meta={meta} />
+            : tab === "load" ? <LoadTab meta={meta} details={det.details} />
+            : tab === "trends" ? <TrendsTab charts={det.details.trends} />
+            : <RawTab meta={meta} details={det.details} />
+        )}
+        {meta && tab === "overview" && <Overview meta={meta} series={live.series} />}
+        {meta && tab === "overview" && meta.rounds >= 2 && (
           <Timeline
             meta={meta}
             series={live.series}
@@ -65,7 +112,7 @@ export function RunPage({ id }: { id: string }) {
             onBins={setBins}
           />
         )}
-        {meta && meta.rounds < 2 && <p className="muted">Waiting for the first probe rounds…</p>}
+        {meta && tab === "overview" && meta.rounds < 2 && <p className="muted">Waiting for the first probe rounds…</p>}
       </main>
     </>
   );

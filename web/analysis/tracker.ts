@@ -105,6 +105,9 @@ export class Tracker {
   /** per real-time target: [rounds, lost, lost or > 40 ms late, lost or > 80 ms late] */
   rt: Map<number, [number, number, number, number]>;
   /** gaps (lost or > 80 ms late in a row) by length in rounds, and the ones still going on */
+  /** per real-time target: per minute (epoch minute) [> 40 ms late, > 80 ms late], for the
+   *  Trends (lost ones not included; they're counted from the rounds) */
+  rtLate: Map<number, Map<number, [number, number]>>;
   gaps = new Map<number, number>();
   gapRun = new Map<number, number>();
   streamRounds = 0;
@@ -139,6 +142,7 @@ export class Tracker {
     const udp = dests.filter((i) => T[i]!.udp);
     this.rtTargets = stun.length ? stun : udp.length ? udp : dests.filter((i) => isIcmp(T[i]!));
     this.rt = new Map(this.rtTargets.map((i) => [i, [0, 0, 0, 0]]));
+    this.rtLate = new Map(this.rtTargets.map((i) => [i, new Map()]));
     const hops = this.main.filter((i) => T[i]!.rank >= RANK_HOP && T[i]!.rank < RANK_DEST && isIcmp(T[i]!));
     let first: number | undefined;
     for (const h of hops) if (first === undefined || T[h]!.rank < T[first]!.rank) first = h;
@@ -209,6 +213,13 @@ export class Tracker {
           c[1] += none ? 1 : 0;
           c[2] += late > 40 || none ? 1 : 0;
           c[3] += late > 80 || none ? 1 : 0;
+          if (late > 40) {
+            const per = this.rtLate.get(i)!, b = Math.floor(t / 60);
+            let row = per.get(b);
+            if (!row) per.set(b, (row = [0, 0]));
+            row[0]++;
+            if (late > 80) row[1]++;
+          }
           if (none || late > 80) this.gapRun.set(i, (this.gapRun.get(i) ?? 0) + 1);
           else {
             const run = this.gapRun.get(i);

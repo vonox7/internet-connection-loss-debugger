@@ -151,7 +151,7 @@ function streamText(d: RunData, live: boolean): string | null {
 }
 
 /** Did a probe group lose clearly more under a load than quiet (more_loss)? */
-function moreLoss(gr: number[] | undefined, q: number[] | undefined, tests: number): boolean {
+export function moreLoss(gr: number[] | undefined, q: number[] | undefined, tests: number): boolean {
   if (!gr || !q || !gr[3] || !q[3]) return false;
   const p = (q[4]! + 1) / (q[3]! + 2);
   return gr[4]! / gr[3]! > p && binomTail(gr[3]!, gr[4]!, p) * tests < 0.01;

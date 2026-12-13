@@ -6,7 +6,7 @@ import index from "../app/index.html";
 import { RunStore } from "./store.ts";
 import { series } from "../analysis/bins.ts";
 import { groups, protocolOf, rounds, silentTargets, loadWindows, targetCounts } from "../analysis/model.ts";
-import type { RunMeta, TargetInfo } from "../schema/api.ts";
+import type { RunDetailsResponse, RunMeta, TargetInfo } from "../schema/api.ts";
 import { KNOWN_HOSTS } from "../analysis/summary.ts";
 import type { LoadedRun } from "./store.ts";
 import { liveResponse } from "./live.ts";
@@ -66,6 +66,7 @@ function meta(r: LoadedRun, a: AnalysisResult | null): RunMeta {
     report: s && {
       live: a!.live,
       rounds: a!.rounds,
+      at: a!.at,
       verdict: s.verdict ?? null,
       comparisons: s.comparisons ?? null,
       realtime: s.realtime,
@@ -102,6 +103,12 @@ const server = Bun.serve({
     "/api/runs/:id/meta": async (req) => {
       const r = await store.get(req.params.id);
       return r ? json(meta(r, await analyzer.get(r))) : notFound();
+    },
+    "/api/runs/:id/details": async (req) => {
+      const r = await store.get(req.params.id);
+      if (!r) return notFound();
+      const a = await analyzer.get(r);
+      return json(a && ({ at: a.at, live: a.live, rounds: a.rounds, events: a.events, ...a.details } satisfies RunDetailsResponse));
     },
     "/api/runs/:id/live": (req, server) =>
       liveResponse(req, server, store, req.params.id, { analysis: (r) => analyzer.peek(r), meta, silent }),

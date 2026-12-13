@@ -5,6 +5,7 @@ import type { EventJson, SummaryJson } from "../schema/files.ts";
 import type { RunState } from "../schema/api.ts";
 import { rounds } from "../analysis/model.ts";
 import type { LoadedRun } from "./store.ts";
+import type { RunDetails } from "../analysis/details.ts";
 
 export interface AnalysisResult {
   rounds: number;
@@ -15,6 +16,7 @@ export interface AnalysisResult {
   at: number;
   summary: SummaryJson & Record<string, unknown>;
   events: EventJson[];
+  details: RunDetails;
 }
 
 export type AnalysisRequest = { id: number; dir: string };

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { rounds } from "../analysis/model.ts";
 import { analyze } from "../analysis/summary.ts";
 import { Tracker } from "../analysis/tracker.ts";
+import { details } from "../analysis/details.ts";
 import { LoadedRun } from "./store.ts";
 import type { AnalysisRequest, AnalysisResponse, AnalysisResult } from "./analysis.ts";
 
@@ -41,7 +42,9 @@ async function run(dir: string): Promise<AnalysisResult | null> {
     await atomicWrite(join(dir, "events.json"), JSON.stringify(a.events, null, 1));
     await atomicWrite(join(dir, "summary.json"), JSON.stringify(summary, null, 1));
   }
-  return { rounds: n, state: r.state, live, at: Date.now(), summary, events: a.events };
+  // the local clock's offset: the trends' slots start on the local hour
+  const det = details(d, a.tracker, -new Date().getTimezoneOffset(), a.timers);
+  return { rounds: n, state: r.state, live, at: Date.now(), summary, events: a.events, details: det };
 }
 
 self.onmessage = async (msg: MessageEvent<AnalysisRequest>) => {

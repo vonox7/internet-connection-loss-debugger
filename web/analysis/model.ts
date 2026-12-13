@@ -48,7 +48,7 @@ export interface RunData {
   /** per target, kept up to date as rounds are added: no answer, answered after a resend */
   nanCount: number[];
   resentCount: number[];
-  traffic: { t: number; bytesIn: number; bytesOut: number }[];
+  traffic: { t: number; bytesIn: number; bytesOut: number; inputErrors: number }[];
   streams: StreamFields[];
   /** stream tests, plus one still running (or cut off) at the end */
   windows: LoadWindow[];
@@ -62,6 +62,12 @@ export interface RunData {
   misread: number[];
   /** per target: (wall time, new TTL) */
   ttlChanges: [number, number | null][][];
+  /** per target: TTL of the last reply (null: none yet) */
+  ttl: (number | null)[];
+  /** per target: TOS byte of the replies -> count */
+  replyTos: Map<number, number>[];
+  /** times --status-cmd ran */
+  statusRuns: number;
   sleep: { asleep: number; awake: number; keep: number | null } | null;
   end: { t: number; reason: string } | null;
   traceroute: string | null;
@@ -85,6 +91,9 @@ export function emptyRun(run: RunJson): RunData {
     quality: new Map(),
     misread: [],
     ttlChanges: run.targets.map(() => []),
+    ttl: run.targets.map(() => null),
+    replyTos: run.targets.map(() => new Map()),
+    statusRuns: 0,
     sleep: null,
     end: null,
     traceroute: null,
@@ -118,7 +127,7 @@ export function addLog(d: RunData, r: LogRecord | { type: string }): void {
   const rec = r as LogRecord;
   switch (rec.type) {
     case "traffic":
-      d.traffic.push({ t: rec.t, bytesIn: rec.bytes_in, bytesOut: rec.bytes_out });
+      d.traffic.push({ t: rec.t, bytesIn: rec.bytes_in, bytesOut: rec.bytes_out, inputErrors: rec.input_errors ?? 0 });
       break;
     case "clock":
       d.clockChecks.push([rec.t, rec.offset_s, rec.uncertainty_s]);
@@ -131,9 +140,19 @@ export function addLog(d: RunData, r: LogRecord | { type: string }): void {
       break;
     case "ttl": {
       const i = d.targets.findIndex((t) => t.name === rec.target);
-      if (i >= 0 && rec.t != null) d.ttlChanges[i]!.push([rec.t, rec.ttl]);
+      if (i < 0) break;
+      if (rec.t != null) d.ttlChanges[i]!.push([rec.t, rec.ttl]);
+      if (rec.ttl != null) d.ttl[i] = rec.ttl;
       break;
     }
+    case "tos": {
+      const i = d.targets.findIndex((t) => t.name === rec.target);
+      if (i >= 0) d.replyTos[i] = new Map(Object.entries(rec.counts).map(([k, v]) => [Number(k), v]));
+      break;
+    }
+    case "status":
+      d.statusRuns++;
+      break;
     case "stream_start":
       d.pendingStream = [rec.t, rec.until, rec.load];
       break;

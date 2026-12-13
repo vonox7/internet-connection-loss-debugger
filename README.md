@@ -125,7 +125,8 @@ route, this Mac's traffic and interface errors, the tool's own delays, clock che
 changes and reply markings, Wi-Fi samples, stream tests, `--status-cmd` output, one record per
 line) and `live.json` (is the run still going). The report adds `report.txt`, `events.txt` /
 `events.json` (all events) and `summary.json`; `./netdiag.py report DIR` writes them again,
-also for a run that was cut off.
+also for a run that was cut off. These files contain your IP addresses, so check them before
+sharing.
 
 ### Web viewer
 
@@ -139,20 +140,21 @@ bun run start          # http://127.0.0.1:8417  (bun run dev: reloads on changes
 
 It lists the runs and shows a run's overview (where the loss starts, loss per part of the
 path) and its loss and latency over time: drag in a chart to zoom in, double-click to zoom
-out. A running run updates every second; zoom to its end and the view follows it.
+out. A running run updates every second; zoom to its end and the view follows it. Tabs show
+the rest, as the terminal's views do: Probes (every probe, and all events), Tests, Load
+(real-time, quiet vs load, stream tests), Trends, Raw.
 The viewer has its own copy of the analysis (in TypeScript, the same results as `report`),
 so a run that was cut off gets its results too, and a running one shows its results so far
 (redone every 15 s). For a cut-off run without a report it writes `summary.json`, so
-`summarize` includes it. It listens on 127.0.0.1 only, as the runs contain IP addresses. `NETDIAG_LOGS` and `PORT`
-change the folder and the port. A run that was cut off shows its raw data; `report` adds the
-analysis.
+`summarize` includes it. It listens on 127.0.0.1 only, as the runs contain IP addresses.
+`NETDIAG_LOGS` and `PORT` change the folder and the port.
 
 Look at a saved run in the same screens as a live one (also from the start screen: pick it
 and press Enter):
 
 ```sh
 ./netdiag.py view netdiag-logs/20261111-230000
-``` These files contain your IP addresses, so check them before sharing.
+```
 
 Compare several runs (different times of day) with:
 
