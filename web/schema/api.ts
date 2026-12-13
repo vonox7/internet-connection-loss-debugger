@@ -1,0 +1,60 @@
+// What the server's API sends to the browser.
+
+import type { RunJson, StreamFields, SummaryJson } from "./files.ts";
+import type { Series } from "../analysis/bins.ts";
+
+export type { Series };
+
+export type RunState = "running" | "finished" | "cut off";
+
+export interface RunListEntry {
+  id: string;
+  start: number;
+  /** seconds from the first to the last round */
+  span: number;
+  state: RunState;
+  linkLabel: string;
+  setup: string;
+  interval: number;
+  /** median loss of the ISP-side ICMP targets, % (from summary.json; null if none) */
+  ispLossPct: number | null;
+  slept: boolean;
+  hasReport: boolean;
+}
+
+export interface TargetInfo {
+  name: string;
+  /** what to call it: label, known host name, or the name */
+  title: string;
+  addr: string;
+  rank: number;
+  protocol: "icmp" | "tcp" | "udp";
+  extra: boolean;
+  /** never answered this kind of probe: left out of the analysis */
+  silent: boolean;
+  /** over all rounds, as the report counts them: lost includes the resent ones */
+  sent: number;
+  lost: number;
+  resent: number;
+  lossPct: number;
+}
+
+export interface RunMeta {
+  id: string;
+  run: RunJson;
+  state: RunState;
+  rounds: number;
+  /** wall time of the first and last round */
+  start: number;
+  end: number;
+  targets: TargetInfo[];
+  /** from summary.json (written by `report`); null for a run without a report or still running */
+  report: Pick<SummaryJson, "verdict" | "comparisons" | "realtime" | "timers" | "slept" | "misread" | "targets"> | null;
+  /** loss events per segment (from events.json) */
+  events: { loss: Record<string, number>; spike: number } | null;
+  streams: StreamFields[];
+  /** stream tests' load windows, including one running or cut off */
+  loadWindows: [number, number, string][];
+  sleep: { asleep: number; awake: number } | null;
+  traceroute: string | null;
+}

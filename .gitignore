@@ -222,3 +222,4 @@ __marimo__/
 # netdiag
 netdiag-logs/
 .DS_Store
+node_modules/

@@ -1,0 +1,215 @@
+// Loss over time on the ISP side (per protocol) and the latency to the ISP's first router,
+// on one shared time axis: drag in any chart to zoom all of them, double-click to zoom out.
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as Plot from "@observablehq/plot";
+import type { RunMeta, Series } from "../schema/api.ts";
+import { api } from "./api.ts";
+import { MARGIN_LEFT, MARGIN_RIGHT, PlotChart } from "./PlotChart.tsx";
+import { clock, ms, pct } from "./format.ts";
+
+const LOSS = "#c4161c";
+const RESENT = "#c99700";
+const BLUE = "#0072b2";
+const LOAD = "#e8e8ec";
+
+/** Device pixels per CSS pixel, kept up to date when the window moves to another screen. */
+function useDevicePixelRatio(): number {
+  const [dpr, setDpr] = useState(() => devicePixelRatio || 1);
+  useEffect(() => {
+    const mq = matchMedia(`(resolution: ${dpr}dppx)`);
+    const on = () => setDpr(devicePixelRatio || 1);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, [dpr]);
+  return dpr;
+}
+
+function useWidth(ref: React.RefObject<HTMLElement | null>): number {
+  const [w, setW] = useState(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setW(Math.floor(e!.contentRect.width)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+  return w;
+}
+
+/** index of the bin under wall time t */
+function binAt(s: Series, t: number): number | null {
+  let lo = 0, hi = s.t0.length - 1;
+  if (hi < 0 || t < s.t0[0]! || t > s.t1[hi]!) return null;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (s.t0[mid]! <= t) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+type Row = { t: Date; [k: string]: number | Date | null | string };
+
+/** step-after needs one more point at the end of the last bin */
+function rows(s: Series, pick: (i: number) => Record<string, number | null | string>): Row[] {
+  const out: Row[] = s.t0.map((t, i) => ({ t: new Date(t * 1000), ...pick(i) }));
+  const last = s.t0.length - 1;
+  if (last >= 0) out.push({ t: new Date(s.t1[last]! * 1000), ...pick(last) });
+  return out;
+}
+
+function niceMax(values: number[], floor: number): number {
+  let m = floor;
+  for (const v of values) if (v > m) m = v;
+  return m;
+}
+
+export function Timeline({ id, meta }: { id: string; meta: RunMeta }) {
+  const box = useRef<HTMLDivElement>(null);
+  const width = useWidth(box);
+  const dpr = useDevicePixelRatio();
+  const [range, setRange] = useState<[number, number] | null>(null);
+  const [series, setSeries] = useState<Series | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [hover, setHover] = useState<number | null>(null);
+
+  // one bin per physical pixel of the plot area
+  const bins = Math.max(10, Math.round((width - MARGIN_LEFT - MARGIN_RIGHT) * dpr));
+  useEffect(() => {
+    if (!width) return;
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      api.series(id, { from: range?.[0], to: range?.[1], bins }, ac.signal)
+        .then((s) => { setSeries(s); setError(null); }, (e: Error) => ac.signal.aborted || setError(e.message));
+    }, 60);
+    return () => { clearTimeout(timer); ac.abort(); };
+  }, [id, range?.[0], range?.[1], bins, width]);
+
+  const domain: [number, number] | null = series
+    ? range ?? [series.runStart, series.runEnd + series.interval]
+    : null;
+
+  const loadMarks = useMemo(
+    () => [Plot.rect(meta.loadWindows, { x1: (w: [number, number, string]) => new Date(w[0] * 1000), x2: (w: [number, number, string]) => new Date(w[1] * 1000), fill: LOAD, clip: true })],
+    [meta.loadWindows],
+  );
+
+  const charts = useMemo(() => {
+    if (!series) return [];
+    const s = series;
+    const out: { key: string; title: string; note: string; height: number; marks: Plot.Markish[]; y: Plot.ScaleOptions }[] = [];
+    const lossY = (vals: number[]): Plot.ScaleOptions => ({ domain: [0, niceMax(vals, 1)], nice: true, tickFormat: (v: number) => `${v}%`, ticks: 4 });
+    if (s.groups.icmp.length) {
+      const outages = s.t0.flatMap((t, i) => (s.outages[i]! > 0 ? [{ t: new Date(((t + s.t1[i]!) / 2) * 1000) }] : []));
+      out.push({
+        key: "icmp", title: "Ping (ICMP)", note: `${s.groups.icmp.length} targets after your router; ▼ = all of them lost at once`, height: 120,
+        y: lossY(s.icmp),
+        marks: [
+          ...loadMarks,
+          Plot.areaY(rows(s, (i) => ({ v: s.icmp[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
+          Plot.dot(outages, { x: "t", frameAnchor: "top", symbol: "triangle2", r: 3, fill: "#1d1d1f", rotate: 180, clip: true }),
+          Plot.ruleY([0]),
+        ],
+      });
+    }
+    if (s.groups.tcp.length) {
+      const data = [
+        ...rows(s, (i) => ({ v: s.tcpLost[i]!, kind: "lost" })),
+        ...rows(s, (i) => ({ v: s.tcpResent[i]!, kind: "resent" })),
+      ];
+      out.push({
+        key: "tcp", title: "TCP handshakes", note: `${s.groups.tcp.length} targets; resent = lost, but TCP's resend got through`, height: 120,
+        y: lossY(s.tcpLost.map((v, i) => v + s.tcpResent[i]!)),
+        marks: [
+          ...loadMarks,
+          Plot.areaY(data, { x: "t", y: "v", z: "kind", fill: (d: Row) => (d.kind === "lost" ? LOSS : RESENT), curve: "step-after", order: ["lost", "resent"], clip: true }),
+          Plot.ruleY([0]),
+        ],
+      });
+    }
+    if (s.groups.udp.length) {
+      out.push({
+        key: "udp", title: "UDP (DNS queries, STUN)", note: `${s.groups.udp.length} targets`, height: 120,
+        y: lossY(s.udp),
+        marks: [
+          ...loadMarks,
+          Plot.areaY(rows(s, (i) => ({ v: s.udp[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
+          Plot.ruleY([0]),
+        ],
+      });
+    }
+    if (s.groups.firstHop) {
+      // spikes would flatten everything else: the axis ends a bit above most bins' maximum
+      const maxes = s.latMax.filter((v): v is number => v !== null).sort((a, b) => a - b);
+      const p50s = s.latP50.filter((v): v is number => v !== null);
+      const top = Math.max(niceMax(p50s, 1) * 1.3, (maxes[Math.floor(maxes.length * 0.95)] ?? 1) * 1.1);
+      const data = rows(s, (i) => ({ min: s.latMin[i]!, p50: s.latP50[i]!, max: s.latMax[i]! }));
+      out.push({
+        key: "lat", title: "Latency to the ISP's first router", note: `${s.groups.firstHop}; line = median, band = fastest to slowest`, height: 130,
+        y: { domain: [0, top], nice: true, tickFormat: (v: number) => `${v} ms`, ticks: 4, clamp: true },
+        marks: [
+          ...loadMarks,
+          Plot.areaY(data, { x: "t", y1: "min", y2: "max", curve: "step-after", fill: BLUE, fillOpacity: 0.18, clip: true }),
+          Plot.lineY(data, { x: "t", y: "p50", curve: "step-after", stroke: BLUE, strokeWidth: 1.2, clip: true }),
+        ],
+      });
+    }
+    return out;
+  }, [series, loadMarks]);
+
+  const i = series && hover !== null ? binAt(series, hover) : null;
+  const k = series?.roundsPerBin ?? 1;
+  const binText = series ? (k * series.interval >= 1 ? `${(k * series.interval).toFixed(k * series.interval >= 10 ? 0 : 1)} s` : `${(k * series.interval * 1000).toFixed(0)} ms`) : "";
+
+  return (
+    <section ref={box}>
+      <div className="timeline-head">
+        <h2>Loss over time</h2>
+        <span className="muted">
+          ISP side, quiet line only{meta.loadWindows.length ? " (grey: stream tests, left out)" : ""} · {binText} per bin · drag to zoom
+        </span>
+        {range && <button onClick={() => setRange(null)}>zoom out</button>}
+      </div>
+      <div className="readout">
+        {series && i !== null ? (
+          <>
+            {clock(series.t0[i]!, true, k * series.interval < 1)}–{clock(series.t1[i]!, true, k * series.interval < 1)}
+            {series.groups.icmp.length > 0 && <> · ping <b className={series.icmp[i]! > 0 ? "loss" : ""}>{pct(series.icmp[i]!)}</b></>}
+            {series.groups.tcp.length > 0 && <> · TCP lost {pct(series.tcpLost[i]!)}, resent {pct(series.tcpResent[i]!)}</>}
+            {series.groups.udp.length > 0 && <> · UDP {pct(series.udp[i]!)}</>}
+            {series.outages[i]! > 0 && <> · <b>{series.outages[i]} full outages</b></>}
+            {series.groups.firstHop && <> · latency {ms(series.latMin[i])} / <b>{ms(series.latP50[i])}</b> / {ms(series.latMax[i])}</>}
+            {series.quiet[i]! < series.rounds[i]! && <> · {series.rounds[i]! - series.quiet[i]!} of {series.rounds[i]} rounds under load</>}
+          </>
+        ) : (
+          <span className="faint">move the mouse over a chart for its values</span>
+        )}
+      </div>
+      {error && <div className="note">{error}</div>}
+      {domain && width > 0 && charts.map((c) => (
+        <div key={c.key}>
+          <div className="chart-title">{c.title} <span className="muted">· {c.note}</span></div>
+          <PlotChart
+            width={width}
+            height={c.height}
+            domain={domain}
+            marks={c.marks}
+            y={c.y}
+            hover={hover}
+            onHover={setHover}
+            onZoom={(a, b) => setRange([a, b])}
+            onReset={() => setRange(null)}
+          />
+        </div>
+      ))}
+      {series && (
+        <div className="legend" style={{ marginTop: 6 }}>
+          <span><i style={{ background: LOSS }} />lost</span>
+          {series.groups.tcp.length > 0 && <span><i style={{ background: RESENT }} />TCP resent</span>}
+          {meta.loadWindows.length > 0 && <span><i style={{ background: LOAD }} />stream test (left out)</span>}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -127,6 +127,22 @@ line) and `live.json` (is the run still going). The report adds `report.txt`, `e
 `events.json` (all events) and `summary.json`; `./netdiag.py report DIR` writes them again,
 also for a run that was cut off.
 
+### Web viewer
+
+`web/` is a viewer for the saved runs in the browser (it reads `netdiag-logs/`, nothing else;
+needs [Bun](https://bun.sh)):
+
+```sh
+cd web && bun install
+bun run start          # http://127.0.0.1:8417  (bun run dev: reloads on changes)
+```
+
+It lists the runs and shows a run's overview (where the loss starts, loss per part of the
+path) and its loss and latency over time: drag in a chart to zoom in, double-click to zoom
+out. It listens on 127.0.0.1 only, as the runs contain IP addresses. `NETDIAG_LOGS` and `PORT`
+change the folder and the port. A run that was cut off shows its raw data; `report` adds the
+analysis.
+
 Look at a saved run in the same screens as a live one (also from the start screen: pick it
 and press Enter):
 
