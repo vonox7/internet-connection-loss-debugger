@@ -1,24 +1,46 @@
 import { useEffect, useMemo, useState } from "react";
-import type { RunMeta, TargetInfo } from "../schema/api.ts";
+import type { RunMeta, Series, TargetInfo } from "../schema/api.ts";
 import { segmentShort } from "../schema/files.ts";
 import { api } from "./api.ts";
 import { StateBadge } from "./RunList.tsx";
 import { clock, ms, pct, span, startTime } from "./format.ts";
 import { Timeline } from "./Timeline.tsx";
+import { type View, useLive } from "./live.ts";
 
 const RANK_ONT = 1, RANK_HOP = 10, RANK_DEST = 100;
 
 export function RunPage({ id }: { id: string }) {
-  const [meta, setMeta] = useState<RunMeta | null>(null);
+  const [first, setFirst] = useState<RunMeta | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [view, setView] = useState<View>({ kind: "all" });
+  const [bins, setBins] = useState(0);
+  // the first meta comes by itself, so the page shows before the charts know their width;
+  // a run without 2 rounds yet has no charts: its updates come at a default width
+  const live = useLive(id, view, bins || (first && first.rounds < 2 ? 1000 : 0));
+  const meta = live.meta ?? first;
 
   useEffect(() => {
     const ac = new AbortController();
-    setMeta(null);
+    setFirst(null);
     setError(null);
-    api.meta(id, ac.signal).then(setMeta, (e: Error) => ac.signal.aborted || setError(e.message));
+    setView({ kind: "all" });
+    api.meta(id, ac.signal).then(setFirst, (e: Error) => ac.signal.aborted || setError(e.message));
     return () => ac.abort();
   }, [id]);
+
+  // a run that stopped has no end to follow anymore: keep the range it showed last
+  useEffect(() => {
+    if (view.kind === "follow" && meta && meta.state !== "running") {
+      setView({ kind: "range", from: meta.end - view.seconds, to: meta.end + meta.run.interval });
+    }
+  }, [meta?.state, view.kind]);
+
+  const zoom = (from: number, to: number) => {
+    const s = live.series;
+    // dragged to the end of a running run: keep following the end with that width
+    const atEnd = s && meta?.state === "running" && to >= s.runEnd - 2 * s.roundsPerBin * s.interval;
+    setView(atEnd ? { kind: "follow", seconds: to - from } : { kind: "range", from, to });
+  };
 
   return (
     <>
@@ -31,8 +53,19 @@ export function RunPage({ id }: { id: string }) {
       </header>
       <main>
         {error && <div className="note">Can't read this run: {error}</div>}
-        {meta && <Overview meta={meta} />}
-        {meta && meta.rounds >= 2 && <Timeline id={id} meta={meta} />}
+        {meta && <Overview meta={meta} series={live.series} />}
+        {meta && meta.rounds >= 2 && (
+          <Timeline
+            meta={meta}
+            series={live.series}
+            error={live.error}
+            view={view}
+            onZoom={zoom}
+            onReset={() => setView({ kind: "all" })}
+            onBins={setBins}
+          />
+        )}
+        {meta && meta.rounds < 2 && <p className="muted">Waiting for the first probe rounds…</p>}
       </main>
     </>
   );
@@ -56,7 +89,7 @@ function Tile({ label, value, sub, bad }: { label: string; value: string; sub?: 
   );
 }
 
-function Overview({ meta }: { meta: RunMeta }) {
+function Overview({ meta, series }: { meta: RunMeta; series: Series | null }) {
   const main = meta.targets.filter((t) => !t.extra && !t.silent);
   const home = main.filter((t) => t.rank <= RANK_ONT && t.protocol === "icmp");
   const hops = main.filter((t) => t.rank >= RANK_HOP && t.rank < RANK_DEST && t.protocol === "icmp").sort((a, b) => a.rank - b.rank);
@@ -133,9 +166,12 @@ function Overview({ meta }: { meta: RunMeta }) {
       )}
       <div className="tiles">
         {tiles.map((t) => <Tile key={t.label} {...t} />)}
-        {hops[0] && (
-          <Tile label="latency to the ISP's first router" value={ms(r?.targets.find((t) => t.name === hops[0]!.name)?.p50 ?? null)} sub="median (from the report)" />
-        )}
+        {hops[0] && (() => {
+          const fromReport = r?.targets.find((t) => t.name === hops[0]!.name)?.p50;
+          return fromReport != null
+            ? <Tile label="latency to the ISP's first router" value={ms(fromReport)} sub="median" />
+            : <Tile label="latency to the ISP's first router" value={ms(medianOf(series?.latP50))} sub="median of the chart's bins (no report yet)" />;
+        })()}
       </div>
       {(meta.events || r?.timers?.length) && (
         <p className="muted" style={{ marginTop: 10 }}>
@@ -157,3 +193,8 @@ function Overview({ meta }: { meta: RunMeta }) {
   );
 }
 
+
+function medianOf(v: (number | null)[] | undefined): number | null {
+  const x = (v ?? []).filter((a): a is number => a !== null).sort((a, b) => a - b);
+  return x.length ? x[x.length >> 1]! : null;
+}

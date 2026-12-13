@@ -16,6 +16,8 @@ export interface SeriesRequest {
 export interface Series {
   interval: number;
   roundsPerBin: number;
+  /** index of the first bin here on the run's bin grid (bin b = rounds b·k … (b+1)·k − 1) */
+  firstBin: number;
   /** the whole run's time range, for the zoom-out */
   runStart: number;
   runEnd: number;
@@ -53,18 +55,28 @@ export function lowerBound(t: Float64Array, x: number, hi = t.length): number {
 }
 
 /** Per round: is it inside a stream test's load window? */
-export function loadedMask(d: RunData, n: number): Uint8Array {
+export function loadedMask(d: RunData, n: number, from = 0): Uint8Array {
   const t = d.t.view();
   const mask = new Uint8Array(n);
   for (const [start, end] of loadWindows(d)) {
-    for (let i = lowerBound(t, start, n); i < n && t[i]! < end; i++) mask[i] = 1;
+    if (end <= (t[from] ?? Infinity)) continue;
+    for (let i = Math.max(from, lowerBound(t, start, n)); i < n && t[i]! < end; i++) mask[i] = 1;
   }
   return mask;
 }
 
 const round3 = (x: number) => Math.round(x * 1000) / 1000;
 
-export function series(d: RunData, g: Groups, req: SeriesRequest): Series {
+/** Which bins a chart gets: k rounds per bin, bins b0 … b1 − 1 on the run's grid. */
+export interface BinPlan {
+  k: number;
+  b0: number;
+  b1: number;
+  /** rounds in the run */
+  n: number;
+}
+
+export function plan(d: RunData, req: SeriesRequest): BinPlan {
   const n = rounds(d);
   const t = d.t.view();
   const runStart = n ? t[0]! : d.run.start;
@@ -76,13 +88,28 @@ export function series(d: RunData, g: Groups, req: SeriesRequest): Series {
   const wanted = Math.max(1, Math.min(20000, Math.floor(req.bins)));
   const k = Math.max(1, Math.ceil((r1 - r0) / wanted));
   // aligned to the run's first round: a bin covers rounds [b·k, (b+1)·k)
-  const b0 = Math.floor(r0 / k);
-  const b1 = Math.ceil(r1 / k);
-  const loaded = loadedMask(d, n);
+  return { k, b0: Math.floor(r0 / k), b1: Math.ceil(r1 / k), n };
+}
+
+export function series(d: RunData, g: Groups, req: SeriesRequest): Series {
+  const p = plan(d, req);
+  return bins(d, g, p.k, p.b0, p.b1);
+}
+
+/** Bins b0 … b1 − 1 of k rounds each (a live update recomputes only the last ones). */
+export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number): Series {
+  const n = rounds(d);
+  const t = d.t.view();
+  const runStart = n ? t[0]! : d.run.start;
+  const runEnd = n ? t[n - 1]! : d.run.start;
+  b1 = Math.min(b1, Math.ceil(n / k));
+  b0 = Math.min(b0, b1);
+  const loaded = loadedMask(d, n, b0 * k);
   const rtt = d.rtt.map((c) => c.view());
   const out: Series = {
     interval: d.run.interval,
     roundsPerBin: k,
+    firstBin: b0,
     runStart,
     runEnd,
     t0: [], t1: [], rounds: [], quiet: [],
@@ -152,4 +179,33 @@ export function series(d: RunData, g: Groups, req: SeriesRequest): Series {
     }
   }
   return out;
+}
+
+const COLUMNS = ["t0", "t1", "rounds", "quiet", "icmp", "tcpLost", "tcpResent", "udp", "outages", "latMin", "latP50", "latMax"] as const;
+
+/** A live update: the bins from `patch.firstBin` on replace the old ones, and bins before
+ *  `b0` drop out (a view that follows the end moves along). The server only sends a patch
+ *  that fits (same k, no gap); anything else stands on its own. */
+export function mergeSeries(old: Series, patch: Series, b0: number): Series {
+  const start = Math.max(b0, old.firstBin);
+  const fits = old.roundsPerBin === patch.roundsPerBin && b0 >= old.firstBin
+    && start <= patch.firstBin && patch.firstBin <= old.firstBin + old.t0.length;
+  if (!fits) return patch;
+  const a = start - old.firstBin, z = patch.firstBin - old.firstBin;
+  const out = { ...patch, firstBin: start } as Series;
+  for (const c of COLUMNS) {
+    (out[c] as (number | null)[]) = [...(old[c] as (number | null)[]).slice(a, z), ...(patch[c] as (number | null)[])];
+  }
+  return out;
+}
+
+/** What a live update sends, from the plan sent last and the one now (with `shape`: what
+ *  changes every bin, e.g. a stream test's window): everything, only the bins from `from` on
+ *  (the last one of before may have grown), or nothing. */
+export function nextUpdate(
+  last: (BinPlan & { shape: string }) | null, now: BinPlan & { shape: string },
+): { kind: "series" } | { kind: "patch"; from: number } | null {
+  if (!last || now.k !== last.k || now.shape !== last.shape || now.b0 < last.b0) return { kind: "series" };
+  if (now.n === last.n && now.b0 === last.b0 && now.b1 === last.b1) return null;
+  return { kind: "patch", from: Math.max(now.b0, Math.min(last.b1, now.b1) - 1) };
 }

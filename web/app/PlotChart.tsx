@@ -50,7 +50,7 @@ export function PlotChart({ width, height, domain, marks, y, hover, onHover, onZ
       marginTop: 6,
       marginBottom: 20,
       style: { fontSize: "11px" },
-      x: { type: "time", domain: domain.map((s) => new Date(s * 1000)), label: null, tickFormat: timeTicks(domain[1] - domain[0]) },
+      x: { type: "time", domain: domain.map((s) => new Date(s * 1000)), label: null, tickFormat: timeTicks(domain[1] - domain[0]), ticks: Math.max(2, Math.floor(width / 110)) },
       y: { grid: true, label: null, ...y },
       marks,
     });
@@ -60,39 +60,48 @@ export function PlotChart({ width, height, domain, marks, y, hover, onHover, onZ
     return () => chart.remove();
   }, [width, height, domain[0], domain[1], marks, y]);
 
-  const px = (e: React.MouseEvent) => {
+  const px = (clientX: number) => {
     const r = box.current!.getBoundingClientRect();
-    return Math.min(width - MARGIN_RIGHT, Math.max(MARGIN_LEFT, e.clientX - r.left));
+    return Math.min(width - MARGIN_RIGHT, Math.max(MARGIN_LEFT, clientX - r.left));
   };
   const time = (p: number) => (x.current ? x.current.invert(p).getTime() / 1000 : null);
   const hoverPx = hover !== null && x.current && hover >= domain[0] && hover <= domain[1]
     ? x.current.apply(new Date(hover * 1000))
     : null;
 
+  /** A drag follows the mouse over the whole page: let go past the chart's edge and the range
+   *  ends at the edge (at the end of a running run: the view follows the end). */
+  const startDrag = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const a = px(e.clientX);
+    let b = a;
+    setDrag({ a, b });
+    const move = (ev: MouseEvent) => {
+      b = px(ev.clientX);
+      setDrag({ a, b });
+    };
+    const up = () => {
+      removeEventListener("mousemove", move);
+      removeEventListener("mouseup", up);
+      setDrag(null);
+      if (Math.abs(b - a) > 4) {
+        const from = time(Math.min(a, b)), to = time(Math.max(a, b));
+        if (from !== null && to !== null) onZoom(from, to);
+      }
+    };
+    addEventListener("mousemove", move);
+    addEventListener("mouseup", up);
+  };
+
   return (
     <div
       ref={box}
       className="chart"
       style={{ width, height }}
-      onMouseMove={(e) => {
-        const p = px(e);
-        onHover(time(p));
-        if (drag) setDrag({ ...drag, b: p });
-      }}
-      onMouseLeave={() => {
-        onHover(null);
-        setDrag(null);
-      }}
-      onMouseDown={(e) => {
-        if (e.button === 0) setDrag({ a: px(e), b: px(e) });
-      }}
-      onMouseUp={() => {
-        if (drag && Math.abs(drag.b - drag.a) > 4) {
-          const a = time(Math.min(drag.a, drag.b)), b = time(Math.max(drag.a, drag.b));
-          if (a !== null && b !== null) onZoom(a, b);
-        }
-        setDrag(null);
-      }}
+      onMouseMove={(e) => onHover(time(px(e.clientX)))}
+      onMouseLeave={() => onHover(null)}
+      onMouseDown={startDrag}
       onDoubleClick={onReset}
     >
       {hoverPx !== null && <div className="hover" style={{ left: hoverPx }} />}

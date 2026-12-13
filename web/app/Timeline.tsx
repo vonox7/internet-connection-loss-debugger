@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as Plot from "@observablehq/plot";
 import type { RunMeta, Series } from "../schema/api.ts";
-import { api } from "./api.ts";
+import type { View } from "./live.ts";
 import { MARGIN_LEFT, MARGIN_RIGHT, PlotChart } from "./PlotChart.tsx";
 import { clock, ms, pct } from "./format.ts";
 
@@ -65,30 +65,31 @@ function niceMax(values: number[], floor: number): number {
   return m;
 }
 
-export function Timeline({ id, meta }: { id: string; meta: RunMeta }) {
+interface Props {
+  meta: RunMeta;
+  series: Series | null;
+  error: string | null;
+  view: View;
+  /** a range dragged out in a chart (s) */
+  onZoom: (from: number, to: number) => void;
+  onReset: () => void;
+  /** how many bins the charts can show: one per physical pixel of the plot area */
+  onBins: (bins: number) => void;
+}
+
+export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const dpr = useDevicePixelRatio();
-  const [range, setRange] = useState<[number, number] | null>(null);
-  const [series, setSeries] = useState<Series | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<number | null>(null);
 
-  // one bin per physical pixel of the plot area
-  const bins = Math.max(10, Math.round((width - MARGIN_LEFT - MARGIN_RIGHT) * dpr));
-  useEffect(() => {
-    if (!width) return;
-    const ac = new AbortController();
-    const timer = setTimeout(() => {
-      api.series(id, { from: range?.[0], to: range?.[1], bins }, ac.signal)
-        .then((s) => { setSeries(s); setError(null); }, (e: Error) => ac.signal.aborted || setError(e.message));
-    }, 60);
-    return () => { clearTimeout(timer); ac.abort(); };
-  }, [id, range?.[0], range?.[1], bins, width]);
+  const bins = width ? Math.max(10, Math.round((width - MARGIN_LEFT - MARGIN_RIGHT) * dpr)) : 0;
+  useEffect(() => onBins(bins), [bins]);
 
-  const domain: [number, number] | null = series
-    ? range ?? [series.runStart, series.runEnd + series.interval]
-    : null;
+  const domain: [number, number] | null = !series ? null
+    : view.kind === "range" ? [view.from, view.to]
+    : view.kind === "follow" ? [series.runEnd - view.seconds, series.runEnd + series.interval]
+    : [series.runStart, series.runEnd + series.interval];
 
   const loadMarks = useMemo(
     () => [Plot.rect(meta.loadWindows, { x1: (w: [number, number, string]) => new Date(w[0] * 1000), x2: (w: [number, number, string]) => new Date(w[1] * 1000), fill: LOAD, clip: true })],
@@ -169,7 +170,8 @@ export function Timeline({ id, meta }: { id: string; meta: RunMeta }) {
         <span className="muted">
           ISP side, quiet line only{meta.loadWindows.length ? " (grey: stream tests, left out)" : ""} · {binText} per bin · drag to zoom
         </span>
-        {range && <button onClick={() => setRange(null)}>zoom out</button>}
+        {view.kind === "follow" && <span className="badge running">following the end</span>}
+        {view.kind !== "all" && <button onClick={onReset}>zoom out</button>}
       </div>
       <div className="readout">
         {series && i !== null ? (
@@ -198,8 +200,8 @@ export function Timeline({ id, meta }: { id: string; meta: RunMeta }) {
             y={c.y}
             hover={hover}
             onHover={setHover}
-            onZoom={(a, b) => setRange([a, b])}
-            onReset={() => setRange(null)}
+            onZoom={onZoom}
+            onReset={onReset}
           />
         </div>
       ))}

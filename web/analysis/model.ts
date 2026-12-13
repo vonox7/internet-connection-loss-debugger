@@ -45,6 +45,9 @@ export interface RunData {
   rtt: Column<Float32Array>[];
   /** per target: round -> handshake ms of a resent TCP probe */
   resendMs: Map<number, number>[];
+  /** per target, kept up to date as rounds are added: no answer, answered after a resend */
+  nanCount: number[];
+  resentCount: number[];
   traffic: { t: number; bytesIn: number; bytesOut: number }[];
   streams: StreamFields[];
   /** stream tests, plus one still running (or cut off) at the end */
@@ -63,6 +66,8 @@ export function emptyRun(run: RunJson): RunData {
     t: new Column((n) => new Float64Array(n)),
     rtt: run.targets.map(() => new Column((n) => new Float32Array(n))),
     resendMs: run.targets.map(() => new Map()),
+    nanCount: run.targets.map(() => 0),
+    resentCount: run.targets.map(() => 0),
     traffic: [],
     streams: [],
     windows: [],
@@ -86,8 +91,12 @@ export function addProbe(d: RunData, line: { t: number; rtt: unknown[] }): void 
     if (typeof v === "number") col.push(v);
     else if (v && typeof v === "object" && "resent" in v) {
       col.push(RESENT);
+      d.resentCount[i]!++;
       d.resendMs[i]!.set(n, Number((v as { resent: unknown }).resent) || 0);
-    } else col.push(NaN);
+    } else {
+      col.push(NaN);
+      d.nanCount[i]!++;
+    }
   }
 }
 
@@ -174,21 +183,18 @@ export function groups(targets: TargetJson[], silent: Set<string>): Groups {
   };
 }
 
-/** Targets that don't answer this kind of probe at all (≥ 90% lost while others answer).
- *  A simpler stand-in for the Python's running check, used when there is no summary.json. */
+/** Targets that don't answer this kind of probe at all (≥ 90% without an answer while others
+ *  answer). A simpler stand-in for the Python's running check, used when there is no
+ *  summary.json. */
 export function silentTargets(d: RunData): Set<string> {
   const n = rounds(d);
   const out = new Set<string>();
   if (n < 40) return out;
-  const lostShare = d.rtt.map((col) => {
-    const v = col.view();
-    let lost = 0;
-    for (let i = 0; i < n; i++) if (Number.isNaN(v[i])) lost++;
-    return lost / n;
-  });
-  if (lostShare.every((s) => s >= 0.9)) return out; // nothing answered: an outage
+  const counts = targetCounts(d);
+  const share = counts.map((c) => (c.lost - c.resent) / n);
+  if (share.every((x) => x >= 0.9)) return out; // nothing answered: an outage
   d.targets.forEach((t, i) => {
-    if (!t.extra && lostShare[i]! >= 0.9) out.add(t.name);
+    if (!t.extra && share[i]! >= 0.9) out.add(t.name);
   });
   return out;
 }
@@ -197,6 +203,10 @@ export function silentTargets(d: RunData): Set<string> {
  *  over all rounds: analyze_series() in netdiag.py. */
 export function targetCounts(d: RunData): { sent: number; lost: number; resent: number }[] {
   const n = rounds(d);
+  if (n === d.t.length) {
+    return d.targets.map((_, i) => ({ sent: n, lost: d.nanCount[i]! + d.resentCount[i]!, resent: d.resentCount[i]! }));
+  }
+  // a sleep made the last rounds void: count the rest
   return d.rtt.map((col) => {
     const v = col.view();
     let lost = 0, resent = 0;

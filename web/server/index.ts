@@ -8,6 +8,7 @@ import { series } from "../analysis/bins.ts";
 import { groups, protocolOf, rounds, silentTargets, loadWindows, targetCounts } from "../analysis/model.ts";
 import type { RunMeta, TargetInfo } from "../schema/api.ts";
 import type { LoadedRun } from "./store.ts";
+import { liveResponse } from "./live.ts";
 
 const LOGS = resolve(process.env.NETDIAG_LOGS ?? resolve(import.meta.dir, "../../netdiag-logs"));
 const PORT = Number(process.env.PORT ?? 8417);
@@ -105,6 +106,7 @@ const server = Bun.serve({
       const r = await store.get(req.params.id);
       return r ? json(meta(r)) : notFound();
     },
+    "/api/runs/:id/live": (req, server) => liveResponse(req, server, store, req.params.id, meta, silent),
     "/api/runs/:id/series": async (req) => {
       const r = await store.get(req.params.id);
       if (!r) return notFound();

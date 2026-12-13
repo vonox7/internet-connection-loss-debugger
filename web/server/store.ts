@@ -183,7 +183,8 @@ export class LoadedRun {
   summary: SummaryJson | null = null;
   events: EventJson[] | null = null;
   state: RunState = "cut off";
-  private derivedMtime = 0;
+  /** mtime of summary.json (0: none): changes when `report` writes it */
+  summaryMtime = 0;
 
   private constructor(readonly dir: string, readonly data: RunData) {
     this.probes = new JsonlTail(join(dir, "probes.jsonl"));
@@ -218,8 +219,8 @@ export class LoadedRun {
     this.state = await runState(this.dir);
     const path = join(this.dir, "summary.json");
     const mtime = existsSync(path) ? statSync(path).mtimeMs : 0;
-    if (mtime !== this.derivedMtime) {
-      this.derivedMtime = mtime;
+    if (mtime !== this.summaryMtime) {
+      this.summaryMtime = mtime;
       this.summary = mtime ? await readJson<SummaryJson>(path) : null;
       this.events = await readJson<EventJson[]>(join(this.dir, "events.json"));
     }
