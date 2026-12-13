@@ -17,7 +17,9 @@ has its own IP, pass it via --ont.
 
 `run` traces the first hops towards 1.1.1.1, then sends one probe to the home
 router, each traced hop and the internet hosts at the same moment: ping (ICMP), a
-TCP handshake and a UDP request (DNS query, STUN like video calls) to the hosts. Where the
+TCP handshake and a UDP request (DNS query, STUN like video calls) to the hosts.
+Every 10 minutes a public iperf3 server sends a 30 Mbit/s UDP stream for 10 s, like a
+game stream (needs iperf3: brew install iperf3; --no-stream turns it off). Where the
 loss rate steps up and stays up for everything behind it is where packets get
 lost:
 
@@ -38,6 +40,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import select
 import signal
@@ -526,6 +529,128 @@ def udp_reply_seq(t, data):
     return None
 
 
+# The UDP stream test: a public iperf3 server sends UDP at a game stream's rate (GeForce Now:
+# 15-75 Mbit/s) for a few seconds. The probes are too small to fill a queue; a stream does.
+# (host, ports, place), from https://iperf.fr/iperf-servers.php: Scaleway first (100 Gbit/s,
+# ten ports), then the other European ones that take UDP (not: TCP-only, out of service,
+# Ukraine, the "-90ms" ones with added delay, IPv6-only names: the test takes IPv4 like the
+# probes). Public servers run one test at a
+# time: a busy one is tried on another port, one that doesn't answer is skipped.
+STREAM_SERVERS = (("ping.online.net", range(5200, 5210), "Scaleway Paris"),
+                  ("iperf3.moji.fr", range(5200, 5241), "Moji Paris"),
+                  ("speedtest.milkywan.fr", range(9200, 9241), "MilkyWan Paris"),
+                  ("speedtest1.serverius.net", (5002,), "Serverius NL"),
+                  ("speedtest2.serverius.net", (5002,), "Serverius NL"),
+                  ("speedtest3.serverius.net", (5002,), "Serverius NL"))
+STREAM_FIELDS = ("start", "end", "server", "addr", "rate_mbps", "secs", "packets", "lost",
+                 "loss_pct", "jitter_ms", "worst_100ms_pct", "glitches", "error")
+# a 100 ms slice of the stream that lost this share of its packets shows as a glitch
+GLITCH_PCT = 5
+
+
+def rate_mbps(rate):
+    """'30M' / '500K' / '1G' / '30' (Mbit/s) -> Mbit/s."""
+    m = re.fullmatch(r"\s*([\d.]+)\s*([kKmMgG]?)", str(rate))
+    if not m:
+        raise ValueError(f"not a rate: {rate}")
+    return float(m.group(1)) * {"k": 0.001, "m": 1, "g": 1000, "": 1}[m.group(2).lower()]
+
+
+def stream_servers(choice=None):
+    """[(host, ports, place)]: the one given as HOST[:PORT], or the public list."""
+    if not choice:
+        return list(STREAM_SERVERS)
+    host, _, port = choice.rpartition(":") if choice.count(":") == 1 else (choice, "", "")
+    return [(host, (int(port),) if port else range(5201, 5202), host)]
+
+
+def ipv4_of(host):
+    """The host's IPv4 address (the probes' path, through the carrier-grade NAT), else host."""
+    try:
+        return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+    except OSError:
+        return host
+
+
+def stream_test(servers, mbps, secs, prefer=0):
+    """One UDP stream test: the server sends `mbps` Mbit/s of 1200-byte UDP packets to this
+    Mac for `secs` seconds. Tries the servers from `prefer` on, other ports when busy.
+    Returns a dict with STREAM_FIELDS (error set and no loss if no server ran it) and the
+    index of the server that ran it."""
+    start = time.time()
+    order = servers[prefer:] + servers[:prefer]
+    error = "no server"
+    tries = 0
+    for k, (host, ports, place) in enumerate(order):
+        ports = list(ports)
+        random.shuffle(ports)
+        addr = ipv4_of(host)
+        for port in ports[:10]:
+            tries += 1
+            if tries > 25:
+                break
+            try:
+                out = subprocess.run(
+                    ["iperf3", "-c", addr, "-p", str(port), "-u", "-R", "-b", f"{mbps}M", "-l", "1200",
+                     "-t", str(secs), "-i", "0.1", "-J", "--connect-timeout", "3000"],
+                    capture_output=True, text=True, timeout=secs + 20).stdout
+                d = json.loads(out)
+            except (subprocess.TimeoutExpired, ValueError, OSError) as e:
+                error = f"{place}: {type(e).__name__}"
+                break           # this server doesn't answer: the next one
+            if "error" in d:
+                error = f"{place}: {d['error'][:60]}"
+                if "busy" in d["error"]:
+                    continue    # another port of the same server
+                break
+            s = d["end"]["sum"]
+            slices = [i["sum"] for i in d.get("intervals", []) if i["sum"].get("packets")]
+            share = [100 * x["lost_packets"] / (x["packets"] + x["lost_packets"])
+                     for x in slices if x["packets"] + x["lost_packets"]]
+            return {"start": start, "end": time.time(), "server": place, "addr": f"{addr}:{port}",
+                    "rate_mbps": mbps, "secs": secs, "packets": s["packets"],
+                    "lost": s["lost_packets"], "loss_pct": s["lost_percent"],
+                    "jitter_ms": s["jitter_ms"], "worst_100ms_pct": max(share, default=0.0),
+                    "glitches": sum(1 for x in share if x >= GLITCH_PCT), "error": ""}, \
+                (prefer + k) % len(servers)
+        if tries > 25:
+            break
+    return {"start": start, "end": time.time(), "server": "", "addr": "", "rate_mbps": mbps,
+            "secs": secs, "packets": 0, "lost": 0, "loss_pct": None, "jitter_ms": None,
+            "worst_100ms_pct": None, "glitches": None, "error": error}, prefer
+
+
+def stream_window(r):
+    """The wall times around a stream test whose probe rounds feel its load."""
+    return (r["start"] - 0.5, (r["end"] or r["start"] + r["secs"]) + 2)
+
+
+def save_stream(out_dir, r):
+    """Append one stream test to stream.csv."""
+    path = os.path.join(out_dir, "stream.csv")
+    new = not os.path.exists(path)
+    with open(path, "a") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(STREAM_FIELDS)
+        w.writerow(["" if r[k] is None else round(r[k], 4) if isinstance(r[k], float) else r[k]
+                    for k in STREAM_FIELDS])
+
+
+def load_stream(folder):
+    """The stream tests of a saved run ([] for runs without, e.g. older ones)."""
+    out = []
+    with contextlib.suppress(OSError, ValueError, StopIteration):
+        with open(os.path.join(folder, "stream.csv")) as f:
+            for row in csv.DictReader(f):
+                r = {}
+                for k in STREAM_FIELDS:
+                    v = row.get(k, "")
+                    r[k] = v if k in ("server", "addr", "error") else (float(v) if v != "" else None)
+                out.append(r)
+    return out
+
+
 def udp_answers(addr, port, tries=3, timeout=1.0):
     """Does addr answer the UDP probe on port (DNS or STUN)?"""
     t = Target("check", addr, RANK_DEST, udp=port)
@@ -863,6 +988,9 @@ class Prober:
         self.status_runs = 0
         self.clock_checks = []     # (time, offset s, uncertainty s) of this Mac's clock
         self.keep = None       # rounds still valid after a sleep
+        self.stream = []       # UDP stream tests: dicts with STREAM_FIELDS
+        self.stream_windows = []   # (start, end) wall times around them, in order
+        self.stream_now = None     # start of the stream test running now
 
     def _quality(self, now):
         """This minute's row of the measurement quality log."""
@@ -1251,6 +1379,15 @@ class EventTracker:
         self.lost = Counter()       # target name -> lost probes so far
         self.resent = Counter()     # target name -> TCP probes answered only after a resend
         self.hist = {t.name: {} for t in prober.targets}    # see update()
+        # real-time view: probes standing in for a call / game stream (STUN, else the other
+        # UDP probes, else ping to the destinations): per target [rounds, lost, > 40 ms late,
+        # > 80 ms late], and the gaps (lost or > 80 ms late in a row) by length in rounds
+        main = [t for t in prober.targets if not t.extra and t.rank == RANK_DEST]
+        self.rt_targets = ([t for t in main if t.udp and t.udp != DNS_PORT]
+                           or [t for t in main if t.udp] or [t for t in main if is_icmp(t)])
+        self.rt = {t.name: [0, 0, 0, 0] for t in self.rt_targets}
+        self.gaps, self.gap_run = Counter(), Counter()
+        self.stream_rounds = 0      # rounds during a stream test (left out of the analysis)
         self.tz = time.localtime().tm_gmtoff      # buckets start on the local minute
         # per round with a loss on the ISP side (after the home router / ONT): (send time,
         # share of those targets) for ICMP lost, TCP lost, TCP resent and UDP lost
@@ -1281,10 +1418,17 @@ class EventTracker:
             # per minute and target: [rounds, lost, resent, resent quickly (by the server),
             # RTTs in 0.5 ms bins], for the Trends views
             b = int((self.p.send_t[n] + self.tz) // TREND_S)
+            # during a stream test the probes feel its load: they're compared in the Tests
+            # tab, but stay out of events, the loss over time, the timers and the real-time view
+            w = self.p.stream_windows
+            i = bisect.bisect_right(w, (self.p.send_t[n], math.inf)) - 1
+            loaded = i >= 0 and self.p.send_t[n] <= w[i][1]
+            self.stream_rounds += loaded
             for t in self.p.targets:
                 h = self.hist[t.name].get(b)
                 if h is None:
-                    h = self.hist[t.name][b] = [0, 0, 0, 0, Counter()]
+                    # [rounds, lost, resent, resent quickly, RTT bins, > 40 ms late, > 80 ms late]
+                    h = self.hist[t.name][b] = [0, 0, 0, 0, Counter(), 0, 0]
                 h[0] += 1
                 v = t.rtt[n]
                 if v is None:
@@ -1297,16 +1441,37 @@ class EventTracker:
                 elif isinstance(v, float):
                     h[4][int(v * 2)] += 1          # 0.5 ms bins
             alive = [t for t in targets if t.name not in self.dead]
-            lost = [t for t in alive if is_lost(t.rtt[n])]
+            if loaded:      # a gap doesn't run on across a stream test
+                for name in list(self.gap_run):
+                    self.gaps[self.gap_run.pop(name)] += 1
+            else:
+                for t in self.rt_targets:
+                    if t.name in self.dead:
+                        continue
+                    v, base, c = t.rtt[n], self.base.get(t.name), self.rt[t.name]
+                    late = isinstance(v, float) and base is not None and v - base
+                    c[0] += 1
+                    c[1] += v is None
+                    c[2] += bool(late and late > 40) or v is None
+                    c[3] += bool(late and late > 80) or v is None
+                    h = self.hist[t.name][b]
+                    h[5] += bool(late and late > 40)
+                    h[6] += bool(late and late > 80)
+                    if v is None or (late and late > 80):
+                        self.gap_run[t.name] += 1
+                    elif self.gap_run[t.name]:
+                        self.gaps[self.gap_run.pop(t.name)] += 1
+            lost = [] if loaded else [t for t in alive if is_lost(t.rtt[n])]
             spiky = []
             for t in alive:
                 v = t.rtt[n]
                 if isinstance(v, float):
                     b = self.base.get(t.name)
                     # same rule as the yellow bars in the dashboard
-                    if b and is_icmp(t) and v > b + SPIKE_MS:
+                    if b and is_icmp(t) and v > b + SPIKE_MS and not loaded:
                         spiky.append(t)
-                    self.windows[t.name].append(v)
+                    if not loaded:     # the baseline is the unloaded line
+                        self.windows[t.name].append(v)
             if lost:
                 self.loss_t.append(self.p.send_t[n])
                 # ISP side = everything after the home router / ONT
@@ -1843,6 +2008,94 @@ def differs(a, n, b, m):
     return abs(a / n - b / m) / math.sqrt(p * (1 - p) * (1 / n + 1 / m)) > 3
 
 
+def gap_buckets(interval):
+    """Gap lengths in rounds for the real-time view: [(label, fewest, most rounds)]: a single
+    probe, up to ~150 ms, up to ~450 ms, longer."""
+    ms = interval * 1000
+    a, b = max(1, int(160 // ms)), max(1, int(460 // ms))
+    span = lambda lo, hi: f"{lo * ms:.0f} ms" if lo == hi else f"{lo * ms:.0f}–{hi * ms:.0f} ms"
+    return [(span(1, 1), 1, 1), (span(2, a), 2, a), (span(a + 1, b), a + 1, b),
+            (f"≥ {(b + 1) * ms:.0f} ms", b + 1, math.inf)]
+
+
+def realtime_text(prober, tracker):
+    """The real-time view: how much of a call / game stream would be lost or come too late,
+    and how often it would freeze (gaps)."""
+    c = [tracker.rt[t.name] for t in tracker.rt_targets if t.name not in tracker.dead]
+    n = sum(x[0] for x in c)
+    if not n:
+        return None
+    pc = lambda i: f"{100 * sum(x[i] for x in c) / n:.2f}%"
+    iv = prober.interval
+    gaps = tracker.gaps + Counter(v for v in tracker.gap_run.values() if v)
+    parts = [f"{sum(v for k, v in gaps.items() if lo <= k <= hi)}× {label}"
+             for label, lo, hi in gap_buckets(iv)]
+    hours = n / len(c) * iv / 3600
+    freezes = sum(v for k, v in gaps.items() if k * iv >= 0.1)
+    names = ", ".join(t.label or KNOWN_HOSTS.get(t.addr, t.name) for t in tracker.rt_targets
+                      if t.name not in tracker.dead)
+    return (f"{names}: lost {pc(1)} · lost or > 40 ms late {pc(2)} (game streaming) · lost or "
+            f"> 80 ms late {pc(3)} (video call) · gaps (lost or > 80 ms late in a row): "
+            + ", ".join(parts) + (f", longest {max(gaps) * iv * 1000:.0f} ms" if gaps else "")
+            + (f" · gaps of 100 ms or more (a visible freeze): {freezes / hours:.1f} per hour and "
+               "stream" if hours >= 0.1 else ""))
+
+
+def stream_text(prober, tracker):
+    """The stream tests so far, and what their load did to the probes."""
+    tests = prober.stream
+    if not tests:
+        return "running the first test" if prober.stream_now else None
+    ok = [r for r in tests if not r["error"]]
+    failed = len(tests) - len(ok)
+    if not ok:
+        return f"no server ran a test ({failed} tried; last: {tests[-1]['error']})"
+    loss = sorted(r["loss_pct"] for r in ok)
+    worst = max(ok, key=lambda r: r["loss_pct"])
+    secs = sum(r["secs"] for r in ok)
+    glitches = sum(r["glitches"] or 0 for r in ok)
+    text = (f"{len(ok)} test{'s' if len(ok) > 1 else ''} at {ok[-1]['rate_mbps']:g} Mbit/s, {ok[-1]['secs']:g} s each: lost "
+            f"median {statistics.median(loss):.2f}%, worst {worst['loss_pct']:.2f}% at "
+            f"{time.strftime('%H:%M', time.localtime(worst['start']))}; glitches (100 ms that lost ≥ {GLITCH_PCT}%) "
+            f"{glitches} in {secs:.0f} s, {3600 * glitches / secs:.0f} per hour of streaming; "
+            f"jitter median {statistics.median(r['jitter_ms'] for r in ok):.2f} ms"
+            + (f"; {failed} found no free server" if failed else ""))
+    # the UDP probes during the tests vs otherwise: loss, and latency (bufferbloat)
+    probes = [t for t in tracker.rt_targets if t.name not in tracker.dead]
+    done, st = tracker.done, prober.send_t
+    rounds = set()
+    for a, b in prober.stream_windows:
+        rounds.update(range(bisect.bisect_left(st, a, 0, done), bisect.bisect_right(st, b, 0, done)))
+    if probes and rounds and done > len(rounds):
+        lost_in = sum(1 for t in probes for n in rounds if t.rtt[n] is None)
+        lost_all = sum(tracker.lost[t.name] for t in probes)
+        k, m = len(rounds) * len(probes), (done - len(rounds)) * len(probes)
+        slower = [t.rtt[n] - tracker.base[t.name] for t in probes if t.name in tracker.base
+                  for n in rounds if isinstance(t.rtt[n], float)]
+        text += (f" · during the tests the probes ({', '.join(t.label or t.name for t in probes)}) "
+                 f"lost {100 * lost_in / k:.2f}% (otherwise {100 * (lost_all - lost_in) / m:.2f}%"
+                 + (", clearly more" if differs(lost_in, k, lost_all - lost_in, m) else "") + ")"
+                 + (f" and answered {statistics.median(slower):+.1f} ms slower (median; a lot = "
+                    "bufferbloat: a queue that fills up under load)" if slower else ""))
+    return text
+
+
+def stream_rows(prober, use_color, last=None):
+    """One line per stream test (the last `last` of them)."""
+    out = []
+    for r in prober.stream[-last if last else 0:]:
+        head = f"  {time.strftime('%H:%M', time.localtime(r['start']))}  "
+        if r["error"]:
+            out.append(color(head + f"no test: {r['error']}", GREY, use_color))
+            continue
+        loss = f"lost {r['loss_pct']:5.2f}%"
+        out.append(head + f"{r['server']:<15} {r['rate_mbps']:g} Mbit/s {r['secs']:g} s  "
+                   + (color(loss, "1;31", use_color) if r["loss_pct"] >= 0.5 else loss)
+                   + f"  worst 100 ms {r['worst_100ms_pct']:5.1f}%  glitches {r['glitches']:g}"
+                   f"  jitter {r['jitter_ms']:.2f} ms")
+    return out
+
+
 def comparisons(prober, tracker):
     """Side questions, answered from the extra probes and logs: [(topic, text)]."""
     done = tracker.done
@@ -1892,6 +2145,12 @@ def comparisons(prober, tracker):
             if udp:
                 pairs("Protocol", t, [("ICMP", t)] + ([("TCP", tcp)] if tcp else []) + [("UDP", udp)],
                       "UDP is treated like the rest", "the protocols are treated differently")
+    rt = realtime_text(prober, tracker)
+    if rt:
+        out.append(("Real-time", rt))
+    st = stream_text(prober, tracker)
+    if st:
+        out.append(("Stream test", st))
     v6 = [(by.get(a), by.get(b)) for a, b in (
         (next((t.name for t in prober.targets if RANK_HOP <= t.rank < RANK_DEST and is_icmp(t)
                and not t.extra), None), "v6-isp"), ("1.1.1.1", "v6-cloudflare"), ("8.8.8.8", "v6-google"))]
@@ -1935,7 +2194,8 @@ def comparisons(prober, tracker):
         f" (last: {max(changes, key=lambda c: c[1])[0].name} at {clock(max(c[1] for c in changes))})"
         if changes else "") + " (the reply's TTL counts the routers on the way: a change = a new route)"
     out.append(("Routes", routes))
-    order = ["Direction", "Protocol", "Packet size", "Priority marking", "IPv4 vs IPv6"]
+    order = ["Real-time", "Stream test", "Direction", "Protocol", "Packet size", "Priority marking",
+             "IPv4 vs IPv6"]
     out.sort(key=lambda o: order.index(o[0]) if o[0] in order else len(order))
     if prober.clock_checks:
         cc = list(prober.clock_checks)
@@ -1969,7 +2229,7 @@ def trends(prober, tracker, link_samples=()):
     if not keys:
         return []
     share = lambda num, den: {b: (100 * num(b) / den(b) if den(b) else 0.0, num(b), den(b)) for b in keys}
-    h = lambda t, b, i: hist[t.name].get(b, [0, 0, 0, 0, None])[i]
+    h = lambda t, b, i: hist[t.name].get(b, [0, 0, 0, 0, None, 0, 0])[i]
     lost = lambda t: share(lambda b: h(t, b, 1) + h(t, b, 2), lambda b: h(t, b, 0))
 
     def p50(t):
@@ -2035,6 +2295,17 @@ def trends(prober, tracker, link_samples=()):
             out.setdefault(int((x[0] + tracker.tz) // TREND_S), []).append(x)
         return {b: (value(v), None, None) for b, v in out.items() if v}
 
+    rt = [t for t in tracker.rt_targets if t.name not in tracker.dead]
+    if rt:
+        tot = lambda *i: (lambda b: sum(h(t, b, k) for t in rt for k in i))
+        groups.append(("Real-time view (calls, games)", "%", [
+            ("lost or > 40 ms late", share(tot(1, 5), tot(0))),
+            ("lost or > 80 ms late", share(tot(1, 6), tot(0)))]))
+    ok = [r for r in prober.stream if not r["error"]]
+    if ok:
+        groups.append((f"UDP stream test ({ok[-1]['rate_mbps']:g} Mbit/s)", "%", [
+            ("lost", per_bucket([(r["start"], r["loss_pct"]) for r in ok],
+                                lambda v: statistics.mean(x[1] for x in v)))]))
     tr = prober.traffic
     if len(tr) > 2:
         own = prober.probe_kbps
@@ -2053,7 +2324,7 @@ def trends(prober, tracker, link_samples=()):
         groups.append(("Mac clock", "ms", [("off from time.apple.com", per_bucket(
             list(prober.clock_checks), lambda v: statistics.mean(x[1] for x in v) * 1000))]))
     loss = ("Loss per destination", "TCP to the destinations", "UDP per destination", "Latency",
-            "Direction")
+            "Direction", "Real-time view", "UDP stream test")
     out = []
     for title, unit, rows in groups:
         rows = [(label, vals) for label, vals in rows if vals]
@@ -2357,6 +2628,13 @@ def read_keys(tracker, stop):
 VIEWS = ("Live", "Timeline", "Tests", "Trends", "Test trends", "Raw")
 
 GROUPS = (
+    ("Real-time", "a call or game stream can't wait for a late packet: later than its buffer "
+     "(~40 ms game streaming, ~80 ms video call) is as good as lost, and several in a row are a "
+     "visible freeze. Measured on the STUN probes (else the other UDP probes, else ping): DNS "
+     "servers add delays of their own. Rounds during a stream test are left out"),
+    ("Stream test", "the probes are too small to fill a queue; a stream does. Regularly a "
+     "public server sends this Mac UDP at a game stream's rate (GeForce Now: 15–75 Mbit/s) for a "
+     "few seconds. Loss here but not in the probes = the line can't carry that rate cleanly"),
     ("Direction", "a lost TCP reply is resent by the server, a lost request by macOS (after "
      "~1 s). Servers that resend sooner (Google: ~0.3 s) show which way packets get lost"),
     ("Protocol", "video calls and game streaming use UDP and don't resend lost packets. The "
@@ -2401,6 +2679,7 @@ def detail_groups(prober, tracker, cols, use_color):
             groups["Protocol"] += [(t, f"{name}: ICMP (ping)")] + [
                 (x, f"{name}: " + (f"TCP handshake" if x.port else "UDP DNS query"))
                 for x in prober.targets if not x.extra and x.addr == t.addr and (x.port or x.udp)]
+    groups["Stream test"] += stream_rows(prober, use_color, 8)
     stun = [t for t in prober.targets if t.udp and t.udp != DNS_PORT and not t.extra]
     if stun:
         groups["Protocol"] += [(t, f"{t.label or t.addr}: UDP STUN request") for t in stun]
@@ -2515,7 +2794,8 @@ def render(prober, tracker, link_desc, wifi_now, started, use_color):
     else:
         top = (color("netdiag", "1", use_color) +
                f"  {link_desc}  ·  {f'{int(el // 60)}m{int(el % 60):02d}s':>7}  ·  "
-               f"{done:>7} rounds @ {prober.interval * 1000:.0f} ms  ·  Ctrl+C stops")
+               f"{done:>7} rounds @ {prober.interval * 1000:.0f} ms  ·  Ctrl+C stops"
+               + (color("  ·  stream test running", WARN, use_color) if prober.stream_now else ""))
     wifi = ""
     if wifi_now:       # Wi-Fi link state, right-aligned on the same line
         w = wifi_now[-1]
@@ -2830,6 +3110,22 @@ def cmd_run(args):
         none = [f"{c[1]}:{c[2]}" for c, f in zip(cand, found) if not f]
         if none:
             su.note(f"no answer, skipped: {', '.join(none)}")
+    stream = None       # (servers, Mbit/s, index of the server that answered)
+    if args.stream:
+        su.step("UDP stream test (a server sends a game stream's rate): finding a free server")
+        mbps = rate_mbps(args.stream_rate)
+        if not shutil.which("iperf3"):
+            su.done("iperf3 not installed (brew install iperf3), skipped", "⚠")
+        else:
+            servers = stream_servers(args.stream_server)
+            r, k = stream_test(servers, min(mbps, 5), 2)
+            if r["error"]:
+                su.done(f"no server answered ({r['error']}), skipped", "⚠")
+            else:
+                stream = (servers, mbps, k)
+                mb = mbps * args.stream_secs / 8 * 3600 / args.stream_every
+                su.done(f"{r['server']} {r['addr']}: {mbps:g} Mbit/s for {args.stream_secs} s every "
+                        f"{args.stream_every // 60} min (~{mb:.0f} MB per hour)")
     if args.extra:
         su.step("Extra probes for the Tests tab (big packets, priority markings, IPv6)")
         extra = extra_probes(targets, first_isp)
@@ -2919,6 +3215,26 @@ def cmd_run(args):
     threading.Thread(target=watch_clock, daemon=True).start()
     if args.status_cmd:
         threading.Thread(target=run_status, daemon=True).start()
+
+    def run_streams():
+        # the first test after a minute (the probes' baseline first), then every
+        # --stream-every s, ±10% so the tests can't line up with a timer on the path
+        servers, mbps, k = stream
+        wait = 60
+        while not prober.stop.wait(wait):
+            prober.stream_now = time.time()
+            with prober.lock:      # before the load starts: these rounds are marked
+                prober.stream_windows.append((prober.stream_now - 0.5,
+                                              prober.stream_now + args.stream_secs + 25))
+            r, k = stream_test(servers, mbps, args.stream_secs, k)
+            with prober.lock:      # the window as it really was
+                prober.stream_windows[-1] = stream_window(r)
+            prober.stream.append(r)
+            prober.stream_now = None
+            save_stream(out_dir, r)
+            wait = args.stream_every * random.uniform(0.9, 1.1)
+    if stream:
+        threading.Thread(target=run_streams, daemon=True).start()
     tty = sys.stdout.isatty()
     term = None
     su.done()
@@ -3131,6 +3447,9 @@ class Replay:
                     t = by[name]
                     t.ttl, t.ttl_changes = d["ttl"], [tuple(x) for x in d["ttl_changes"]]
                     t.reply_tos = Counter({int(k): v for k, v in d["reply_tos"].items()})
+        self.stream = load_stream(folder)
+        self.stream_windows = [stream_window(r) for r in self.stream]
+        self.stream_now = None
         self.wifi_scan, self.wifi_samples = None, []
         with contextlib.suppress(OSError, ValueError):
             w = json.load(open(os.path.join(folder, "wifi.json")))
@@ -3439,6 +3758,13 @@ def _report(prober, tracker, link, iface, full, link_samples, counters_before, o
     for line in loss_over_time(tracker.isp_loss, first, last, prober.interval, timers, 80, False,
                                False):
         print(line)
+    if prober.stream:
+        print("\n── UDP stream tests " + "─" * 42)
+        for line in stream_rows(prober, False):
+            print(line)
+        if tracker.stream_rounds:
+            print(f"  ({tracker.stream_rounds} probe rounds during the tests are left out of the "
+                  "events, the loss over time and the timer search)")
     comp = comparisons(prober, tracker)
     info["comparisons"] = comp
     if comp:
@@ -3505,6 +3831,13 @@ def write_summaries(prober, tracker, stats, info, link, setup, out_dir):
                "periodic": info.get("periodic"), "comparisons": info.get("comparisons"),
                "version": RUN_VERSION, "slept": prober.slept, "misread": len(prober.misread),
                "timers": info.get("timers"), "clock": prober.clock_checks,
+               "stream": prober.stream,
+               "realtime": {"targets": [t.name for t in tracker.rt_targets],
+                            "rounds": sum(c[0] for c in tracker.rt.values()),
+                            "lost": sum(c[1] for c in tracker.rt.values()),
+                            "late40": sum(c[2] for c in tracker.rt.values()),
+                            "late80": sum(c[3] for c in tracker.rt.values()),
+                            "gaps": {str(k): v for k, v in sorted(tracker.gaps.items())}},
                "argv": getattr(prober, "argv", None) or sys.argv[1:]}
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -3518,8 +3851,9 @@ def cmd_summarize(args):
     if not paths:
         sys.exit("No summary.json found (runs made with this version of netdiag write one).")
     head = ("| start | min | setup | probe | first device | ISP first hop | internet ICMP "
-            "| internet TCP: resent / lost | internet UDP | loss starts | timers | tests |")
-    lines = [head, "|" + "---|" * 12]
+            "| internet TCP: resent / lost | internet UDP | real-time: late or lost / freezes per h "
+            "| stream test: lost median / worst | loss starts | timers | tests |")
+    lines = [head, "|" + "---|" * 14]
     for p in paths:
         s = json.load(open(p))
         live = [t for t in s["targets"] if not t["silent"] and not t.get("extra")]
@@ -3537,6 +3871,16 @@ def cmd_summarize(args):
             res = statistics.median(100 * (t.get("resent") or 0) / max(1, t["sent"]) for t in dest_tcp)
             tcp = f"{res:.2f}% / {statistics.median(t['loss_pct'] for t in dest_tcp) - res:.2f}%" \
                 if all(t.get("resent") is not None for t in dest_tcp) else med(dest_tcp) + " (not split)"
+        rt = s.get("realtime") or {}
+        realtime = "-"
+        if rt.get("rounds"):
+            hours = rt["rounds"] / max(1, len(rt["targets"])) * s["interval"] / 3600
+            freezes = sum(v for k, v in rt["gaps"].items() if int(k) * s["interval"] >= 0.1)
+            realtime = f"{100 * rt['late80'] / rt['rounds']:.2f}% / {freezes / max(hours, 1e-9):.1f}"
+        ok = [r for r in s.get("stream") or [] if not r.get("error")]
+        stream = (f"{statistics.median(r['loss_pct'] for r in ok):.2f}% / "
+                  f"{max(r['loss_pct'] for r in ok):.2f}% ({len(ok)}× {ok[0]['rate_mbps']:g} Mbit/s)"
+                  if ok else "-")
         timers = ", ".join(f"{c['period']} s ({100 * c['hits'] / c['cycles']:.0f}%)"
                            for c in s.get("timers") or []) or (
             f"{s['periodic']['period']} s" if s.get("periodic") else "-")
@@ -3558,7 +3902,7 @@ def cmd_summarize(args):
             f"| {time.strftime('%a %Y-%m-%d %H:%M', time.localtime(s['start']))} "
             f"| {(s['end'] - s['start']) / 60:.0f} | {s['setup']}/{s['link']} "
             f"| {s['interval'] * 1000:.0f} ms | {fmt(first)} | {fmt(isp)} | {med(dest_icmp)} "
-            f"| {tcp} | {med(dest_udp)} | {(v['from'] + ' → ' + v['to']) if v else 'unclear'} "
+            f"| {tcp} | {med(dest_udp)} | {realtime} | {stream} | {(v['from'] + ' → ' + v['to']) if v else 'unclear'} "
             f"| {timers} | {tests} |")
     out = "\n".join(lines)
     print(out)
@@ -3946,6 +4290,15 @@ def build_parser():
     r.add_argument("--no-udp", dest="udp", action="store_false",
                    help="don't add UDP probes (DNS queries to the internet hosts, STUN requests to "
                         "Google's and Cloudflare's STUN servers)")
+    r.add_argument("--no-stream", dest="stream", action="store_false",
+                   help="don't run the UDP stream test (needs iperf3: brew install iperf3)")
+    r.add_argument("--stream-rate", default="30M",
+                   help="rate of the UDP stream test (default 30M = 30 Mbit/s, like GeForce Now)")
+    r.add_argument("--stream-secs", type=int, default=10, help="length of a stream test (default 10 s)")
+    r.add_argument("--stream-every", type=int, default=600,
+                   help="seconds between stream tests (default 600)")
+    r.add_argument("--stream-server", help="iperf3 server HOST[:PORT] for the stream test "
+                   "(default: a list of public ones)")
     r.add_argument("--no-extra", dest="extra", action="store_false",
                    help="don't add the extra probes (big packets, priority markings, IPv6)")
     r.add_argument("--status-cmd", help="shell command whose output is logged to status.txt "

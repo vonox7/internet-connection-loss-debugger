@@ -10,7 +10,9 @@ Instead of pinging one host, `netdiag.py` probes every station on the path **at 
 moment** — your home router, the first hops of your ISP, and four destinations that a
 typical ISP reaches over different exits (Cloudflare 1.1.1.1, Google 8.8.8.8, OpenDNS
 208.67.222.222, Wikipedia 185.15.58.224; ICMP, TCP handshakes and UDP: DNS queries, plus STUN
-requests to Google's and Cloudflare's STUN servers, like video calls send) — 20 times per second. Where the loss rate steps up and stays up for everything
+requests to Google's and Cloudflare's STUN servers, like video calls send) — 20 times per second.
+Every 10 minutes a public iperf3 server also sends a 30 Mbit/s UDP stream for 10 s, like a game
+stream: the small probes don't fill a queue, a stream does. Where the loss rate steps up and stays up for everything
 behind it is where packets get lost.
 
 ## Quick start
@@ -32,7 +34,7 @@ Privacy & Security → Local Network) to reach the router; the tool warns you if
 ## What you see while it runs
 
 The tool runs full screen (like `top`; your terminal comes back as it was when it ends). A
-startup screen ticks off each preparation step (connection, route, TCP ports, UDP servers, extra probes,
+startup screen ticks off each preparation step (connection, route, TCP ports, UDP servers, stream test server, extra probes,
 clock), then six views take over, switched with ← / → or `1`–`6` (tabs at the top):
 
 **1 Live** — what's happening right now?
@@ -58,6 +60,11 @@ clock), then six views take over, switched with ← / → or `1`–`6` (tabs at 
 
 **3 Tests** — what kind of loss is it? Each with an explanation, a statistical verdict and
 its probes next to the normal ones they're compared with:
+- *real-time*: what a call or game stream would see: lost, or later than its buffer (40 ms game
+  streaming, 80 ms video call), and gaps of several such packets in a row (a visible freeze),
+  by length and per hour;
+- *stream test*: each 30 Mbit/s UDP test with its loss, worst 100 ms, glitches and jitter, and
+  how the probes did during the tests (more loss or latency under load: bufferbloat);
 - *direction*: a server that resends a lost reply sooner than macOS resends a lost request
   (Google: ~0.3 s vs ~1 s) shows whether packets get lost on the way to you or from you;
 - *protocol*: ping, TCP handshake and UDP request to the same destination. Different loss
@@ -73,7 +80,8 @@ morning after a night run.) One chart per topic, in the style of the loss-over-t
 with its series as grouped bars (e.g. small and big packets side by side per time slot),
 and per series the first and the last hour, the lowest and the highest hour, and whether
 start and end differ (with a statistical test for the loss rates). *Trends*: loss per
-destination, TCP resent / lost, UDP per destination, latency, direction. *Test trends*: packet size, priority
+destination, TCP resent / lost, UDP per destination, real-time view, stream test, latency,
+direction. *Test trends*: packet size, priority
 marking, IPv4 vs IPv6, your own traffic, Wi-Fi signal, route changes, measurement quality.
 The report has the same section.
 
@@ -121,7 +129,7 @@ Compare several runs (different times of day) with:
 ```
 
 One row per run: loss at your first device, at the ISP's first hop and on the internet
-(ICMP; TCP split into resent and lost; UDP), where the loss starts, the regular timers found and
+(ICMP; TCP split into resent and lost; UDP), the real-time view, the stream tests, where the loss starts, the regular timers found and
 the test results.
 
 Analyze a saved run again with the current version (e.g. after an update of the tool):
@@ -140,6 +148,8 @@ Analyze a saved run again with the current version (e.g. after an update of the 
 ./netdiag.py run --hops 8 --hosts 1.1.1.1 9.9.9.9
 ./netdiag.py run --no-tcp          # without the TCP handshakes
 ./netdiag.py run --no-udp          # without the UDP probes (DNS, STUN)
+./netdiag.py run --stream-rate 50M # stream test at 50 Mbit/s (default 30M, every 10 min, 10 s)
+./netdiag.py run --no-stream       # without the stream test (it needs: brew install iperf3)
 ./netdiag.py run --no-extra        # without the big / marked / IPv6 extra probes
 ./netdiag.py run --status-cmd 'CMD' # log CMD's output every 5 min (status.txt), e.g. a
                                    # script that reads your ONT's optical values
@@ -173,6 +183,9 @@ equipment is ruled out and the problem is on the line / ISP side.
 - Unprivileged ICMP sockets (no sudo) plus non-blocking TCP handshakes and UDP requests
   (a DNS query for a cached name, a STUN binding request); all stations get
   one probe per round at the same moment, so losses on a shared segment line up.
+- Stream test: `iperf3 -u -R` against public servers from iperf.fr (Scaleway first, another
+  port when one is busy), over IPv4 like the probes. Probe rounds during a test stay out of
+  the events, the loss over time and the timer search.
 - Localization like `mtr`, but with a check that two destinations losing in the same round
   happens far more often than chance (real shared loss, not ICMP rate limiting).
 - Periodicity: for every interval and phase, counts cycles with a loss at that moment,
