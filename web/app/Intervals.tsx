@@ -30,13 +30,14 @@ export function LossPerHour({ tables, keys }: { tables: HourTable[]; keys: Set<s
         <thead>
           <tr>
             <th />
+            <th className="num total-col">whole run</th>
             {hours.map((h) => <th key={h} className="num">{clock(h, false)}</th>)}
           </tr>
         </thead>
         <tbody>
           {shown.map((t) => (
             <Fragment key={t.key}>
-              <tr className="section"><td colSpan={hours.length + 1}>{TITLES[t.key]}</td></tr>
+              <tr className="section"><td colSpan={hours.length + 2}>{TITLES[t.key]}</td></tr>
               {t.rows.map((r) => {
                 const c = r.kind === "loss" && t.rows.length === 1 ? LOSS : rowColor(r);
                 return (
@@ -45,6 +46,7 @@ export function LossPerHour({ tables, keys }: { tables: HourTable[]; keys: Set<s
                       <i className="swatch" style={c ? { background: c } : undefined} />
                       <span className={r.maybe ? "warn" : ""}>{r.label}{r.maybe ? " (maybe)" : ""}</span>
                     </td>
+                    <td className="num total-col">{pct(r.total)}</td>
                     {r.values.map((v, i) => <td key={i} className="num">{pct(v)}</td>)}
                   </tr>
                 );

@@ -48,6 +48,8 @@ export interface HourRow {
   maybe?: boolean;
   /** % of the ISP-side probes in the hour's quiet rounds */
   values: number[];
+  /** the same over the whole run */
+  total: number;
 }
 
 export interface HourTable {
@@ -59,27 +61,32 @@ export interface HourTable {
 
 /** Per protocol, the loss per hour; ping split by timer (loss_blocks in netdiag.py). */
 export function lossPerHour(isp: Record<IspKind, [number, number][]>, start: number, end: number, interval: number, timers: Candidate[], live: boolean, windows: LoadWindow[], tzMinutes: number, has: { icmp: boolean; tcp: boolean; udp: boolean }): HourTable[] {
+  type Bucket = [number, number, number, number[]];
   const sig = timers.filter((c) => significance(c) === 2);
   // live also shows the possibly significant timers (a longer run will tell)
   const shown = timers.filter((c) => significance(c) >= (live ? 1 : 2));
   const by = (l: [number, number][], ts: Candidate[] = []) => lossByTime(l, start, end, interval, ts, 3600, windows, tzMinutes);
-  const pct = (n: number, rounds: number) => (100 * n) / rounds;
-  const hours = (h: [number, number, number, number[]][]) => h.map((x) => Math.max(x[0], start));
-  const out: HourTable[] = [];
-  const timerRows = (h: [number, number, number, number[]][]) => shown.map((c, k): HourRow => {
+  /** a row's % per hour and over the whole run, of the lost probes `lost` picks per bucket */
+  const row = (label: string, kind: HourRow["kind"], h: Bucket[], lost: (x: Bucket, i: number) => number, more: Partial<HourRow> = {}): HourRow => {
+    let n = 0, rounds = 0;
+    const values = h.map((x, i) => {
+      const v = lost(x, i);
+      n += v;
+      rounds += x[1];
+      return (100 * v) / x[1];
+    });
+    return { label, kind, values, total: rounds ? (100 * n) / rounds : 0, ...more };
+  };
+  const hours = (h: Bucket[]) => h.map((x) => Math.max(x[0], start));
+  const timerRows = (h: Bucket[]) => shown.map((c, k): HourRow => {
     const ok = significance(c) === 2;
-    return { label: `every ${c.period} s`, kind: "timer", ...(ok ? { k: sig.indexOf(c) } : { maybe: true }), values: h.map((x) => pct(x[3][k]!, x[1])) };
+    return row(`every ${c.period} s`, "timer", h, (x) => x[3][k]!, ok ? { k: sig.indexOf(c) } : { maybe: true });
   });
-  const at = (x: [number, number, number, number[]]) => x[3].reduce((a, b) => a + b, 0);
+  const at = (x: Bucket) => x[3].reduce((a, b) => a + b, 0);
+  const out: HourTable[] = [];
   if (has.icmp) {
     const h = by(isp.icmp, shown);
-    out.push({
-      key: "icmp", hours: hours(h), rows: [
-        { label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) },
-        { label: "random", kind: "random", values: h.map((x) => pct(x[2] - x[3].reduce((a, b) => a + b, 0), x[1])) },
-        ...timerRows(h),
-      ],
-    });
+    out.push({ key: "icmp", hours: hours(h), rows: [row("loss", "loss", h, (x) => x[2]), row("random", "random", h, (x) => x[2] - at(x)), ...timerRows(h)] });
   }
   if (has.tcp) {
     // a timer's part: the probes lost or resent at its moments; resent and lost: the rest
@@ -87,21 +94,19 @@ export function lossPerHour(isp: Record<IspKind, [number, number][]>, start: num
     const rest = shown.length ? ", random" : "";
     out.push({
       key: "tcp", hours: hours(l), rows: [
-        { label: "loss", kind: "loss", values: l.map((x, i) => pct(x[2] + r[i]![2], x[1])) },
-        { label: "resent" + rest, kind: "resent", values: r.map((x) => pct(x[2] - at(x), x[1])) },
-        { label: "lost" + rest, kind: "lost", values: l.map((x) => pct(x[2] - at(x), x[1])) },
-        ...timerRows(l.map((x, i) => [x[0], x[1], x[2] + r[i]![2], x[3].map((v, k) => v + r[i]![3][k]!)])),
+        row("loss", "loss", l, (x, i) => x[2] + r[i]![2]),
+        row("resent" + rest, "resent", r, (x) => x[2] - at(x)),
+        row("lost" + rest, "lost", l, (x) => x[2] - at(x)),
+        ...timerRows(l.map((x, i): Bucket => [x[0], x[1], x[2] + r[i]![2], x[3].map((v, k) => v + r[i]![3][k]!)])),
       ],
     });
   }
   if (has.udp) {
     const h = by(isp.udp, shown);
     out.push({
-      key: "udp", hours: hours(h), rows: shown.length ? [
-        { label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) },
-        { label: "random", kind: "random", values: h.map((x) => pct(x[2] - at(x), x[1])) },
-        ...timerRows(h),
-      ] : [{ label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) }],
+      key: "udp", hours: hours(h), rows: shown.length
+        ? [row("loss", "loss", h, (x) => x[2]), row("random", "random", h, (x) => x[2] - at(x)), ...timerRows(h)]
+        : [row("loss", "loss", h, (x) => x[2])],
     });
   }
   return out;

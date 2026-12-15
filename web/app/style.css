@@ -107,3 +107,4 @@ table.hour-table tr.total td { font-weight: 600; }
 .swatch { display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: baseline; }
 .interval-view { margin: 10px 0 14px; }
 .interval-view table.grid { margin-top: 4px; }
+table.hour-table .total-col { border-right: 1px solid var(--line); }
