@@ -66,32 +66,43 @@ export function lossPerHour(isp: Record<IspKind, [number, number][]>, start: num
   const pct = (n: number, rounds: number) => (100 * n) / rounds;
   const hours = (h: [number, number, number, number[]][]) => h.map((x) => Math.max(x[0], start));
   const out: HourTable[] = [];
+  const timerRows = (h: [number, number, number, number[]][]) => shown.map((c, k): HourRow => {
+    const ok = significance(c) === 2;
+    return { label: `every ${c.period} s`, kind: "timer", ...(ok ? { k: sig.indexOf(c) } : { maybe: true }), values: h.map((x) => pct(x[3][k]!, x[1])) };
+  });
+  const at = (x: [number, number, number, number[]]) => x[3].reduce((a, b) => a + b, 0);
   if (has.icmp) {
     const h = by(isp.icmp, shown);
     out.push({
       key: "icmp", hours: hours(h), rows: [
         { label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) },
         { label: "random", kind: "random", values: h.map((x) => pct(x[2] - x[3].reduce((a, b) => a + b, 0), x[1])) },
-        ...shown.map((c, k): HourRow => {
-          const ok = significance(c) === 2;
-          return { label: `every ${c.period} s`, kind: "timer", ...(ok ? { k: sig.indexOf(c) } : { maybe: true }), values: h.map((x) => pct(x[3][k]!, x[1])) };
-        }),
+        ...timerRows(h),
       ],
     });
   }
   if (has.tcp) {
-    const l = by(isp.tcpLost), r = by(isp.tcpResent);
+    // a timer's part: the probes lost or resent at its moments; resent and lost: the rest
+    const l = by(isp.tcpLost, shown), r = by(isp.tcpResent, shown);
+    const rest = shown.length ? ", random" : "";
     out.push({
       key: "tcp", hours: hours(l), rows: [
         { label: "loss", kind: "loss", values: l.map((x, i) => pct(x[2] + r[i]![2], x[1])) },
-        { label: "resent", kind: "resent", values: r.map((x) => pct(x[2], x[1])) },
-        { label: "lost", kind: "lost", values: l.map((x) => pct(x[2], x[1])) },
+        { label: "resent" + rest, kind: "resent", values: r.map((x) => pct(x[2] - at(x), x[1])) },
+        { label: "lost" + rest, kind: "lost", values: l.map((x) => pct(x[2] - at(x), x[1])) },
+        ...timerRows(l.map((x, i) => [x[0], x[1], x[2] + r[i]![2], x[3].map((v, k) => v + r[i]![3][k]!)])),
       ],
     });
   }
   if (has.udp) {
-    const h = by(isp.udp);
-    out.push({ key: "udp", hours: hours(h), rows: [{ label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) }] });
+    const h = by(isp.udp, shown);
+    out.push({
+      key: "udp", hours: hours(h), rows: shown.length ? [
+        { label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) },
+        { label: "random", kind: "random", values: h.map((x) => pct(x[2] - at(x), x[1])) },
+        ...timerRows(h),
+      ] : [{ label: "loss", kind: "loss", values: h.map((x) => pct(x[2], x[1])) }],
+    });
   }
   return out;
 }

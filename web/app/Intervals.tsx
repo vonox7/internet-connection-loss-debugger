@@ -1,6 +1,7 @@
 // Below the loss over time, as the TUI's Timeline view: the loss per hour (ping split into
 // the regular timers and the random rest) and the regular loss intervals found.
 
+import { Fragment } from "react";
 import type { Candidate, IntervalView } from "../analysis/timers.ts";
 import { significance } from "../analysis/timers.ts";
 import type { HourRow, HourTable } from "../analysis/overtime.ts";
@@ -19,36 +20,39 @@ function rowColor(r: HourRow): string | null {
 export function LossPerHour({ tables, keys }: { tables: HourTable[]; keys: Set<string> }) {
   const shown = tables.filter((t) => keys.has(t.key));
   if (!shown.length) return null;
+  // the same hours for every protocol: one table, a section each
+  const hours = shown[0]!.hours;
   return (
     <section>
       <h2>Loss per hour</h2>
-      <p className="muted">ISP side, quiet line only: % of the probes lost{shown.some((t) => t.key === "icmp" && t.rows.length > 2) ? "; ping split into the losses at a regular timer's moment and the random rest" : ""}.</p>
-      <div className="hour-tables">
-        {shown.map((t) => (
-          <table key={t.key} className="grid hour-table">
-            <thead>
-              <tr>
-                <th>{TITLES[t.key]}</th>
-                {t.hours.map((h) => <th key={h} className="num">{clock(h, false)}</th>)}
-              </tr>
-            </thead>
-            <tbody>
+      <p className="muted">ISP side, quiet line only: % of the probes lost{shown.some((t) => t.rows.some((r) => r.kind === "timer")) ? "; split into the losses at a regular timer's moment and the random rest" : ""}.</p>
+      <table className="grid hour-table">
+        <thead>
+          <tr>
+            <th />
+            {hours.map((h) => <th key={h} className="num">{clock(h, false)}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {shown.map((t) => (
+            <Fragment key={t.key}>
+              <tr className="section"><td colSpan={hours.length + 1}>{TITLES[t.key]}</td></tr>
               {t.rows.map((r) => {
-                const c = r.kind === "loss" && t.key === "udp" ? LOSS : rowColor(r);
+                const c = r.kind === "loss" && t.rows.length === 1 ? LOSS : rowColor(r);
                 return (
                   <tr key={r.label} className={r.kind === "loss" ? "total" : ""}>
                     <td>
-                      {c ? <i className="swatch" style={{ background: c }} /> : <i className="swatch" />}
+                      <i className="swatch" style={c ? { background: c } : undefined} />
                       <span className={r.maybe ? "warn" : ""}>{r.label}{r.maybe ? " (maybe)" : ""}</span>
                     </td>
                     {r.values.map((v, i) => <td key={i} className="num">{pct(v)}</td>)}
                   </tr>
                 );
               })}
-            </tbody>
-          </table>
-        ))}
-      </div>
+            </Fragment>
+          ))}
+        </tbody>
+      </table>
     </section>
   );
 }

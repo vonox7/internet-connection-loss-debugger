@@ -2024,54 +2024,83 @@ def bar_chart(cols, start, use_color, height, axis, colors):
 
 
 def loss_blocks(isp, start, end, interval, timers, size, use_color, live, windows=()):
-    """ICMP and TCP loss of the ISP-side targets: [(title, chart columns, chart colors,
+    """ICMP, TCP and UDP loss of the ISP-side targets: [(title, chart columns, chart colors,
     legend, [(row label, legend color, label color, [% per hour])], hour starts)].
-    ICMP is split into the regular timers and the rest, TCP into resent and lost."""
+    Each is split into the regular timers and the rest; TCP's rest into resent and lost."""
     sig = [c for c in timers if significance(c) == 2]
     # live also shows the possibly significant timers (a longer run will tell)
     timers = [c for c in timers if significance(c) >= (1 if live else 2)]
     pct = lambda n, rounds: 100 * n / rounds
-    out = []
-    if isp["icmp"] or not (isp["tcp_lost"] or isp["tcp_resent"] or isp.get("udp")):
-        b = loss_by_time(isp["icmp"], start, end, interval, sig, size, windows)
-        h = loss_by_time(isp["icmp"], start, end, interval, timers, 3600, windows)
-        rows = [("loss", "", "1", [pct(x[2], x[1]) for x in h]),
-                ("random", "1;31", "", [pct(x[2] - sum(x[3]), x[1]) for x in h])]
+    by = lambda losses, ts, sz: loss_by_time(losses, start, end, interval, ts, sz, windows)
+
+    def timer_rows(h):
+        """per shown timer: its share per hour (h: loss_by_time with `timers`)"""
+        rows = []
         for k, c in enumerate(timers):
             ok = significance(c) == 2
             rows.append((f"every {c['period']} s" + ("" if ok or not live else " (maybe)"),
                          timer_color(sig.index(c)) if ok else "", "" if ok else WARN,
                          [pct(x[3][k], x[1]) for x in h]))
-        legend = color("█", "1;31", use_color) + " random loss   " + (
+        return rows
+
+    def timer_legend(rest):
+        return rest + (
             color("█", TIMER_COLOR, use_color) + f" at the timer every {sig[0]['period']} s" + (
                 "   " + color("█", OTHER_TIMER_COLOR, use_color) + " at the other timers (every "
                 + ", ".join(str(c["period"]) for c in sig[1:]) + " s)" if sig[1:] else "")
             if sig else color("no statistically significant timer found", GREY, use_color))
+
+    def at(x, k=None):
+        """a bucket's loss at the first timer (k=0), at the others (k=1), at any (None)"""
+        return sum(x[3]) if k is None else x[3][0] if not k else sum(x[3][1:])
+
+    out = []
+    if isp["icmp"] or not (isp["tcp_lost"] or isp["tcp_resent"] or isp.get("udp")):
+        b = by(isp["icmp"], sig, size)
+        h = by(isp["icmp"], timers, 3600)
+        rows = [("loss", "", "1", [pct(x[2], x[1]) for x in h]),
+                ("random", "1;31", "", [pct(x[2] - at(x), x[1]) for x in h])] + timer_rows(h)
+        legend = timer_legend(color("█", "1;31", use_color) + " random loss   ")
         # bottom up: the first timer, the other timers, the random rest
-        out.append(("ICMP (ping)", [(x[0], [pct(x[3][0], x[1]) if sig else 0, pct(sum(x[3][1:]), x[1]),
-                                            pct(x[2] - sum(x[3]), x[1])]) for x in b],
+        out.append(("ICMP (ping)", [(x[0], [pct(at(x, 0), x[1]) if sig else 0, pct(at(x, 1), x[1]),
+                                            pct(x[2] - at(x), x[1])]) for x in b],
                     (TIMER_COLOR, OTHER_TIMER_COLOR, "1;31"), legend, rows, [x[0] for x in h]))
     if isp["tcp_lost"] or isp["tcp_resent"]:
-        lb = loss_by_time(isp["tcp_lost"], start, end, interval, [], size, windows)
-        rb = loss_by_time(isp["tcp_resent"], start, end, interval, [], size, windows)
-        lh = loss_by_time(isp["tcp_lost"], start, end, interval, [], 3600, windows)
-        rh = loss_by_time(isp["tcp_resent"], start, end, interval, [], 3600, windows)
+        lb, rb = by(isp["tcp_lost"], sig, size), by(isp["tcp_resent"], sig, size)
+        lh, rh = by(isp["tcp_lost"], timers, 3600), by(isp["tcp_resent"], timers, 3600)
+        # a timer's part: the probes lost or resent at its moments; resent and lost: the rest
+        rest = ", random" if timers else ""
         rows = [("loss", "", "1", [pct(l[2] + r[2], l[1]) for l, r in zip(lh, rh)]),
-                ("resent", WARN, "", [pct(r[2], r[1]) for r in rh]),
-                ("lost", "1;31", "", [pct(l[2], l[1]) for l in lh])]
-        legend = (color("█", WARN, use_color) + " resent (answered after a resend)   "
-                  + color("█", "1;31", use_color) + " lost (no answer even after a resend)")
-        out.append(("TCP (handshakes)", [(l[0], [pct(l[2], l[1]), pct(r[2], r[1])])
+                ("resent" + rest, WARN, "", [pct(r[2] - at(r), r[1]) for r in rh]),
+                ("lost" + rest, "1;31", "", [pct(l[2] - at(l), l[1]) for l in lh])]
+        rows += timer_rows([(l[0], l[1], l[2] + r[2], [a + c for a, c in zip(l[3], r[3])])
+                            for l, r in zip(lh, rh)])
+        legend = timer_legend(color("█", WARN, use_color) + " resent (answered after a resend)   "
+                              + color("█", "1;31", use_color) + " lost (no answer even after a resend)"
+                              + ("   " if sig else ""))
+        if not sig:
+            legend = legend.replace(color("no statistically significant timer found", GREY, use_color), "")
+        # bottom up: the first timer, the other timers, lost, resent
+        out.append(("TCP (handshakes)", [(l[0], [pct(at(l, 0) + at(r, 0), l[1]) if sig else 0,
+                                                 pct(at(l, 1) + at(r, 1), l[1]),
+                                                 pct(l[2] - at(l), l[1]), pct(r[2] - at(r), r[1])])
                                          for l, r in zip(lb, rb)],
-                    ("1;31", WARN), legend, rows, [x[0] for x in lh]))
+                    (TIMER_COLOR, OTHER_TIMER_COLOR, "1;31", WARN), legend.rstrip(), rows,
+                    [x[0] for x in lh]))
     if isp.get("udp"):
-        b = loss_by_time(isp["udp"], start, end, interval, [], size, windows)
-        h = loss_by_time(isp["udp"], start, end, interval, [], 3600, windows)
-        rows = [("loss", "1;31", "1", [pct(x[2], x[1]) for x in h])]
-        legend = color("█", "1;31", use_color) + " lost (UDP isn't resent: a video call or game " \
-                                                  "stream just misses it)"
-        out.append(("UDP (DNS, STUN: like calls, games)", [(x[0], [pct(x[2], x[1])]) for x in b],
-                    ("1;31",), legend, rows, [x[0] for x in h]))
+        b = by(isp["udp"], sig, size)
+        h = by(isp["udp"], timers, 3600)
+        rows = ([("loss", "", "1", [pct(x[2], x[1]) for x in h]),
+                 ("random", "1;31", "", [pct(x[2] - at(x), x[1]) for x in h])] + timer_rows(h)
+                if timers else [("loss", "1;31", "1", [pct(x[2], x[1]) for x in h])])
+        legend = timer_legend(color("█", "1;31", use_color) + " random loss (UDP isn't resent: a "
+                              "video call or game stream just misses it)   ")
+        if not sig:
+            legend = legend.replace(color("no statistically significant timer found", GREY, use_color), "").rstrip()
+        out.append(("UDP (DNS, STUN: like calls, games)",
+                    [(x[0], [pct(at(x, 0), x[1]) if sig else 0, pct(at(x, 1), x[1]),
+                             pct(x[2] - at(x), x[1])]) for x in b],
+                    (TIMER_COLOR, OTHER_TIMER_COLOR, "1;31"), legend, rows, [x[0] for x in h]))
     return out
 
 

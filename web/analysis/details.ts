@@ -6,7 +6,7 @@ import { RANK_DEST, RANK_ONT, isIcmp } from "../schema/files.ts";
 import { type RunData, RESENT, loadWindows, rounds } from "./model.ts";
 import { type HourTable, lossPerHour } from "./overtime.ts";
 import { moreLoss } from "./summary.ts";
-import { TRAFFIC_LEVELS, type Tracker, probeKbps } from "./tracker.ts";
+import { type IspKind, TRAFFIC_LEVELS, type Tracker, probeKbps } from "./tracker.ts";
 import { type TrendChart, trendCharts, trends } from "./trends.ts";
 import { type Candidate, type IntervalView, atTimer, scanViews, significance } from "./timers.ts";
 
@@ -38,9 +38,9 @@ export interface RunDetails {
   intervals: IntervalView[];
   /** per protocol the ISP side's loss per hour, ping split by timer */
   lossPerHour: HourTable[];
-  /** ping losses at a statistically significant timer: [send time, share of the ISP-side
-   *  pings lost, the timer's index] */
-  timerLoss: [number, number, number][];
+  /** per kind, the losses at a statistically significant timer: [send time, share of the
+   *  ISP-side probes of that kind lost, the timer's index] */
+  timerLoss: Record<IspKind, [number, number, number][]>;
   raw: {
     /** per ICMP target: name, reply TTL, its changes, reply markings (TOS byte: count) */
     routes: { name: string; ttl: number | null; changes: number; lastChange: number | null; tos: [number, number][] }[];
@@ -152,10 +152,12 @@ export function details(d: RunData, tr: Tracker, tzMinutes: number, timers: Cand
     return { ...v, found };
   });
   const sig = whole.filter((c) => significance(c) === 2);
-  const timerLoss: [number, number, number][] = [];
-  for (const [t, share] of tr.ispLoss.icmp) {
-    const k = sig.findIndex((c) => atTimer(c, t));
-    if (k >= 0) timerLoss.push([t, share, k]);
+  const timerLoss = { icmp: [], tcpLost: [], tcpResent: [], udp: [] } as Record<IspKind, [number, number, number][]>;
+  for (const kind of Object.keys(timerLoss) as IspKind[]) {
+    for (const [t, share] of tr.ispLoss[kind]) {
+      const k = sig.findIndex((c) => atTimer(c, t));
+      if (k >= 0) timerLoss[kind].push([t, share, k]);
+    }
   }
   const isp = T.filter((t) => t.rank > RANK_ONT);
   const has = { icmp: isp.some(isIcmp), tcp: isp.some((t) => !!t.port), udp: isp.some((t) => !!t.udp) };
