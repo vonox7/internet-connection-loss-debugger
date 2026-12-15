@@ -105,10 +105,10 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
       const outages = s.t0.flatMap((t, i) => (s.outages[i]! > 0 ? [{ t: new Date(((t + s.t1[i]!) / 2) * 1000) }] : []));
       out.push({
         key: "icmp", title: "Ping (ICMP)", note: `${s.groups.icmp.length} targets after your router; ▼ = all of them lost at once`, height: 120,
-        y: lossY(s.icmp),
+        y: lossY(s.icmp.map((v, i) => v + s.icmpLoad[i]!)),
         marks: [
           ...loadMarks,
-          Plot.areaY(rows(s, (i) => ({ v: s.icmp[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
+          Plot.areaY(rows(s, (i) => ({ v: s.icmp[i]! + s.icmpLoad[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
           Plot.dot(outages, { x: "t", frameAnchor: "top", symbol: "triangle2", r: 3, fill: "#1d1d1f", rotate: 180, clip: true }),
           Plot.ruleY([0]),
         ],
@@ -116,12 +116,12 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
     }
     if (s.groups.tcp.length) {
       const data = [
-        ...rows(s, (i) => ({ v: s.tcpLost[i]!, kind: "lost" })),
-        ...rows(s, (i) => ({ v: s.tcpResent[i]!, kind: "resent" })),
+        ...rows(s, (i) => ({ v: s.tcpLost[i]! + s.tcpLostLoad[i]!, kind: "lost" })),
+        ...rows(s, (i) => ({ v: s.tcpResent[i]! + s.tcpResentLoad[i]!, kind: "resent" })),
       ];
       out.push({
         key: "tcp", title: "TCP handshakes", note: `${s.groups.tcp.length} targets; resent = lost, but TCP's resend got through`, height: 120,
-        y: lossY(s.tcpLost.map((v, i) => v + s.tcpResent[i]!)),
+        y: lossY(s.tcpLost.map((v, i) => v + s.tcpResent[i]! + s.tcpLostLoad[i]! + s.tcpResentLoad[i]!)),
         marks: [
           ...loadMarks,
           Plot.areaY(data, { x: "t", y: "v", z: "kind", fill: (d: Row) => (d.kind === "lost" ? LOSS : RESENT), curve: "step-after", order: ["lost", "resent"], clip: true }),
@@ -132,10 +132,10 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
     if (s.groups.udp.length) {
       out.push({
         key: "udp", title: "UDP (DNS queries, STUN)", note: `${s.groups.udp.length} targets`, height: 120,
-        y: lossY(s.udp),
+        y: lossY(s.udp.map((v, i) => v + s.udpLoad[i]!)),
         marks: [
           ...loadMarks,
-          Plot.areaY(rows(s, (i) => ({ v: s.udp[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
+          Plot.areaY(rows(s, (i) => ({ v: s.udp[i]! + s.udpLoad[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
           Plot.ruleY([0]),
         ],
       });
@@ -152,7 +152,7 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
         marks: [
           ...loadMarks,
           Plot.areaY(data, { x: "t", y1: "min", y2: "max", curve: "step-after", fill: BLUE, fillOpacity: 0.18, clip: true }),
-          Plot.lineY(data, { x: "t", y: "p50", curve: "step-after", stroke: BLUE, strokeWidth: 1.2, clip: true }),
+          Plot.lineY(data, { x: "t", y: "p50", curve: "step-after", stroke: BLUE, strokeWidth: 0.35, clip: true }),
         ],
       });
     }
@@ -168,7 +168,7 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
       <div className="timeline-head">
         <h2>Loss over time</h2>
         <span className="muted">
-          ISP side, quiet line only{meta.loadWindows.length ? " (grey: stream tests, left out)" : ""} · {binText} per bin · drag to zoom
+          ISP side{meta.loadWindows.length ? " (grey: during a stream test)" : ""} · {binText} per bin · drag to zoom
         </span>
         {view.kind === "follow" && <span className="badge running">following the end</span>}
         {view.kind !== "all" && <button onClick={onReset}>zoom out</button>}
@@ -177,12 +177,12 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
         {series && i !== null ? (
           <>
             {clock(series.t0[i]!, true, k * series.interval < 1)}–{clock(series.t1[i]!, true, k * series.interval < 1)}
-            {series.groups.icmp.length > 0 && <> · ping <b className={series.icmp[i]! > 0 ? "loss" : ""}>{pct(series.icmp[i]!)}</b></>}
-            {series.groups.tcp.length > 0 && <> · TCP lost {pct(series.tcpLost[i]!)}, resent {pct(series.tcpResent[i]!)}</>}
-            {series.groups.udp.length > 0 && <> · UDP {pct(series.udp[i]!)}</>}
+            {series.groups.icmp.length > 0 && <> · ping <b className={series.icmp[i]! + series.icmpLoad[i]! > 0 ? "loss" : ""}>{pct(series.icmp[i]! + series.icmpLoad[i]!)}</b></>}
+            {series.groups.tcp.length > 0 && <> · TCP lost {pct(series.tcpLost[i]! + series.tcpLostLoad[i]!)}, resent {pct(series.tcpResent[i]! + series.tcpResentLoad[i]!)}</>}
+            {series.groups.udp.length > 0 && <> · UDP {pct(series.udp[i]! + series.udpLoad[i]!)}</>}
             {series.outages[i]! > 0 && <> · <b>{series.outages[i]} full outages</b></>}
             {series.groups.firstHop && <> · latency {ms(series.latMin[i])} / <b>{ms(series.latP50[i])}</b> / {ms(series.latMax[i])}</>}
-            {series.quiet[i]! < series.rounds[i]! && <> · {series.rounds[i]! - series.quiet[i]!} of {series.rounds[i]} rounds under load</>}
+            {series.quiet[i]! < series.rounds[i]! && <> · {series.quiet[i]! ? `${series.rounds[i]! - series.quiet[i]!} of ${series.rounds[i]} rounds` : "all"} during a stream test</>}
           </>
         ) : (
           <span className="faint">move the mouse over a chart for its values</span>
@@ -209,7 +209,7 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
         <div className="legend" style={{ marginTop: 6 }}>
           <span><i style={{ background: LOSS }} />lost</span>
           {series.groups.tcp.length > 0 && <span><i style={{ background: RESENT }} />TCP resent</span>}
-          {meta.loadWindows.length > 0 && <span><i style={{ background: LOAD }} />stream test (left out)</span>}
+          {meta.loadWindows.length > 0 && <span><i style={{ background: LOAD }} />during a stream test</span>}
         </div>
       )}
     </section>

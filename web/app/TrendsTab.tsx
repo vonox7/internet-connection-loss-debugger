@@ -52,8 +52,8 @@ function Chart({ c }: { c: TrendChart }) {
       if (sparse) data = data.filter((d) => d.v !== null);
       const stroke = sel === null || sel === i ? SERIES[i % SERIES.length]! : GREY;
       return [
-        Plot.line(data, { x: "t", y: "v", stroke, strokeWidth: sel === i ? 2.5 : 1.6  }), // a null value leaves a gap
-        ...(few || sparse ? [Plot.dot(data.filter((d) => d.v !== null), { x: "t", y: "v", fill: stroke, r: 2 })] : []),
+        Plot.line(data, { x: "t", y: "v", stroke, strokeWidth: sel === i ? 1.5 : 0.75  }), // a null value leaves a gap
+        ...(few || sparse ? [Plot.dot(data.filter((d) => d.v !== null), { x: "t", y: "v", fill: stroke, r: 1.5 })] : []),
       ];
     });
     const chart = Plot.plot({

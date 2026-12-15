@@ -12,7 +12,9 @@ export interface SeriesRequest {
   bins: number;
 }
 
-/** Columns, one entry per bin. Shares are % of the probes in the bin's quiet rounds. */
+/** Columns, one entry per bin. Loss shares are % of all the bin's probes, split by when they
+ *  were lost: on the quiet line, or during a stream test (`…Load`); the two add up to the
+ *  bin's loss. A bin without a stream test has only the quiet part. */
 export interface Series {
   interval: number;
   roundsPerBin: number;
@@ -27,12 +29,16 @@ export interface Series {
   /** rounds in the bin, and how many of them were quiet (not during a stream test) */
   rounds: number[];
   quiet: number[];
-  /** ISP side (after the home router / ONT), quiet rounds only: average share of the
-   *  group's probes lost, % */
+  /** ISP side (after the home router / ONT): share of the group's probes lost, % */
   icmp: number[];
   tcpLost: number[];
   tcpResent: number[];
   udp: number[];
+  /** the same, lost during a stream test */
+  icmpLoad: number[];
+  tcpLostLoad: number[];
+  tcpResentLoad: number[];
+  udpLoad: number[];
   /** quiet rounds where every ISP-side ICMP target lost its probe (a full outage) */
   outages: number[];
   /** the ISP's first router, ms over the bin's answered probes (null: none answered) */
@@ -45,17 +51,20 @@ export interface Series {
   probes?: ProbeBins[];
 }
 
-/** One probe's bins: lost and resent, % of its probes in the quiet rounds (resent = TCP got
- *  it through on a resend); its answers' fastest / median / slowest ms over all rounds. */
+/** One probe's bins: lost and resent, % of its probes (resent = TCP got it through on a
+ *  resend), on the quiet line and during a stream test (`…Load`); its answers' fastest /
+ *  median / slowest ms. */
 export interface ProbeBins {
   lost: number[];
   resent: number[];
+  lostLoad: number[];
+  resentLoad: number[];
   min: (number | null)[];
   p50: (number | null)[];
   max: (number | null)[];
 }
 
-const PROBE_COLUMNS = ["lost", "resent", "min", "p50", "max"] as const;
+const PROBE_COLUMNS = ["lost", "resent", "lostLoad", "resentLoad", "min", "p50", "max"] as const;
 
 /** first index with t[i] >= x in a sorted array */
 export function lowerBound(t: Float64Array, x: number, hi = t.length): number {
@@ -128,6 +137,7 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number, p
     runEnd,
     t0: [], t1: [], rounds: [], quiet: [],
     icmp: [], tcpLost: [], tcpResent: [], udp: [], outages: [],
+    icmpLoad: [], tcpLostLoad: [], tcpResentLoad: [], udpLoad: [],
     latMin: [], latP50: [], latMax: [],
     groups: {
       icmp: g.isp.icmp.map((i) => d.targets[i]!.name),
@@ -138,26 +148,28 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number, p
   };
   const lat: number[] = [];
   const per: ProbeBins[] | undefined = probes
-    ? d.targets.map(() => ({ lost: [], resent: [], min: [], p50: [], max: [] }))
+    ? d.targets.map(() => ({ lost: [], resent: [], lostLoad: [], resentLoad: [], min: [], p50: [], max: [] }))
     : undefined;
   const answers = new Float64Array(k);
   for (let b = b0; b < b1; b++) {
     const lo = b * k;
     const hi = Math.min(n, lo + k);
-    let quiet = 0, icmp = 0, tcpLost = 0, tcpResent = 0, udp = 0, outages = 0;
+    let quiet = 0, outages = 0;
+    // [quiet line, during a stream test]
+    const icmp = [0, 0], tcpLost = [0, 0], tcpResent = [0, 0], udp = [0, 0];
     lat.length = 0;
     for (let r = lo; r < hi; r++) {
       if (g.firstHop !== null) {
         const v = rtt[g.firstHop]![r]!;
         if (v >= 0) lat.push(v);
       }
-      if (loaded[r]) continue;
-      quiet++;
+      const L = loaded[r]!;
+      if (!L) quiet++;
       let lostIcmp = 0;
       for (const i of g.isp.icmp) if (Number.isNaN(rtt[i]![r]!)) lostIcmp++;
       if (g.isp.icmp.length) {
-        icmp += lostIcmp / g.isp.icmp.length;
-        if (lostIcmp === g.isp.icmp.length) outages++;
+        icmp[L]! += lostIcmp / g.isp.icmp.length;
+        if (!L && lostIcmp === g.isp.icmp.length) outages++;
       }
       if (g.isp.tcp.length) {
         let lost = 0, resent = 0;
@@ -166,30 +178,32 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number, p
           if (Number.isNaN(v)) lost++;
           else if (v === RESENT) resent++;
         }
-        tcpLost += lost / g.isp.tcp.length;
-        tcpResent += resent / g.isp.tcp.length;
+        tcpLost[L]! += lost / g.isp.tcp.length;
+        tcpResent[L]! += resent / g.isp.tcp.length;
       }
       if (g.isp.udp.length) {
         let lost = 0;
         for (const i of g.isp.udp) if (Number.isNaN(rtt[i]![r]!)) lost++;
-        udp += lost / g.isp.udp.length;
+        udp[L]! += lost / g.isp.udp.length;
       }
     }
-    const pct = (x: number) => (quiet ? round3((100 * x) / quiet) : 0);
+    const pct = (x: number) => round3((100 * x) / (hi - lo));
     if (per) {
       for (let i = 0; i < per.length; i++) {
         const col = rtt[i]!;
-        let lost = 0, resent = 0, m = 0;
+        const lost = [0, 0], resent = [0, 0];
+        let m = 0;
         for (let r = lo; r < hi; r++) {
           const v = col[r]!;
           if (v >= 0) answers[m++] = v;
-          if (loaded[r]) continue;
-          if (Number.isNaN(v)) lost++;
-          else if (v === RESENT) resent++;
+          if (Number.isNaN(v)) lost[loaded[r]!]!++;
+          else if (v === RESENT) resent[loaded[r]!]!++;
         }
         const pb = per[i]!;
-        pb.lost.push(pct(lost));
-        pb.resent.push(pct(resent));
+        pb.lost.push(pct(lost[0]!));
+        pb.resent.push(pct(resent[0]!));
+        pb.lostLoad.push(pct(lost[1]!));
+        pb.resentLoad.push(pct(resent[1]!));
         if (m) {
           const a = answers.subarray(0, m).sort();
           pb.min.push(round3(a[0]!));
@@ -206,10 +220,14 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number, p
     out.t1.push(hi < n ? t[hi]! : t[hi - 1]! + d.run.interval);
     out.rounds.push(hi - lo);
     out.quiet.push(quiet);
-    out.icmp.push(pct(icmp));
-    out.tcpLost.push(pct(tcpLost));
-    out.tcpResent.push(pct(tcpResent));
-    out.udp.push(pct(udp));
+    out.icmp.push(pct(icmp[0]!));
+    out.tcpLost.push(pct(tcpLost[0]!));
+    out.tcpResent.push(pct(tcpResent[0]!));
+    out.udp.push(pct(udp[0]!));
+    out.icmpLoad.push(pct(icmp[1]!));
+    out.tcpLostLoad.push(pct(tcpLost[1]!));
+    out.tcpResentLoad.push(pct(tcpResent[1]!));
+    out.udpLoad.push(pct(udp[1]!));
     out.outages.push(outages);
     if (lat.length) {
       lat.sort((a, b) => a - b);
@@ -226,7 +244,7 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number, p
   return out;
 }
 
-const COLUMNS = ["t0", "t1", "rounds", "quiet", "icmp", "tcpLost", "tcpResent", "udp", "outages", "latMin", "latP50", "latMax"] as const;
+const COLUMNS = ["t0", "t1", "rounds", "quiet", "icmp", "tcpLost", "tcpResent", "udp", "icmpLoad", "tcpLostLoad", "tcpResentLoad", "udpLoad", "outages", "latMin", "latP50", "latMax"] as const;
 
 /** A live update: the bins from `patch.firstBin` on replace the old ones, and bins before
  *  `b0` drop out (a view that follows the end moves along). The server only sends a patch

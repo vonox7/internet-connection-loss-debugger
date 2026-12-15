@@ -68,7 +68,7 @@ export function ProbeCharts({ meta, series, order, view, onZoom, onReset, onBins
     let m = 1;
     for (const i of shown) {
       const p = s.probes![i]!;
-      for (let b = 0; b < p.lost.length; b++) m = Math.max(m, p.lost[b]! + p.resent[b]!);
+      for (let b = 0; b < p.lost.length; b++) m = Math.max(m, p.lost[b]! + p.resent[b]! + p.lostLoad[b]! + p.resentLoad[b]!);
     }
     return m;
   }, [s, shown.join()]);
@@ -80,8 +80,8 @@ export function ProbeCharts({ meta, series, order, view, onZoom, onReset, onBins
       const p = s.probes![i]!;
       const tcp = meta.targets[i]!.protocol === "tcp";
       const data = tcp
-        ? [...rows(s, (b) => ({ v: p.lost[b]!, kind: "lost" })), ...rows(s, (b) => ({ v: p.resent[b]!, kind: "resent" }))]
-        : rows(s, (b) => ({ v: p.lost[b]!, kind: "lost" }));
+        ? [...rows(s, (b) => ({ v: p.lost[b]! + p.lostLoad[b]!, kind: "lost" })), ...rows(s, (b) => ({ v: p.resent[b]! + p.resentLoad[b]!, kind: "resent" }))]
+        : rows(s, (b) => ({ v: p.lost[b]! + p.lostLoad[b]!, kind: "lost" }));
       const loss = [
         ...loadMarks,
         Plot.areaY(data, { x: "t", y: "v", z: "kind", fill: (d: Row) => (d.kind === "lost" ? LOSS : RESENT), curve: "step-after", order: ["lost", "resent"], clip: true }),
@@ -98,7 +98,7 @@ export function ProbeCharts({ meta, series, order, view, onZoom, onReset, onBins
         lat: [
           ...loadMarks,
           Plot.areaY(lat, { x: "t", y1: "min", y2: "max", curve: "step-after", fill: BLUE, fillOpacity: 0.18, clip: true }),
-          Plot.lineY(lat, { x: "t", y: "p50", curve: "step-after", stroke: BLUE, strokeWidth: 1.2, clip: true }),
+          Plot.lineY(lat, { x: "t", y: "p50", curve: "step-after", stroke: BLUE, strokeWidth: 0.35, clip: true }),
         ],
         latY: { domain: [0, top], nice: true, tickFormat: (v: number) => `${v} ms`, ticks: 3, clamp: true },
       });
@@ -116,7 +116,7 @@ export function ProbeCharts({ meta, series, order, view, onZoom, onReset, onBins
       <div className="timeline-head">
         <h2>Each probe over time</h2>
         <span className="muted">
-          loss in the quiet rounds{meta.loadWindows.length ? " (grey: stream tests, left out)" : ""}, one scale for all · latency: line = median,
+          loss{meta.loadWindows.length ? " (grey: during a stream test)" : ""}, one scale for all · latency: line = median,
           band = fastest to slowest · {s ? `${binText} per bin · ` : ""}drag to zoom
         </span>
         {view.kind === "follow" && <span className="badge running">following the end</span>}
@@ -124,7 +124,7 @@ export function ProbeCharts({ meta, series, order, view, onZoom, onReset, onBins
       </div>
       <div className="readout">
         {s && b !== null
-          ? <>{clock(s.t0[b]!, true, binS < 1)}–{clock(s.t1[b]!, true, binS < 1)}{s.quiet[b]! < s.rounds[b]! && <> · {s.rounds[b]! - s.quiet[b]!} of {s.rounds[b]} rounds under load</>}</>
+          ? <>{clock(s.t0[b]!, true, binS < 1)}–{clock(s.t1[b]!, true, binS < 1)}{s.quiet[b]! < s.rounds[b]! && <> · {s.quiet[b]! ? `${s.rounds[b]! - s.quiet[b]!} of ${s.rounds[b]} rounds` : "all"} during a stream test</>}</>
           : <span className="faint">move the mouse over a chart for its values</span>}
       </div>
       {!s && <p className="muted">Loading the charts…</p>}
@@ -140,8 +140,8 @@ export function ProbeCharts({ meta, series, order, view, onZoom, onReset, onBins
               <span className="probe-values">
                 {b !== null ? (
                   <>
-                    lost <b className={p.lost[b]! > 0 ? "loss" : ""}>{pct(p.lost[b]!)}</b>
-                    {t.protocol === "tcp" && <> · resent {pct(p.resent[b]!)}</>}
+                    lost <b className={p.lost[b]! + p.lostLoad[b]! > 0 ? "loss" : ""}>{pct(p.lost[b]! + p.lostLoad[b]!)}</b>
+                    {t.protocol === "tcp" && <> · resent {pct(p.resent[b]! + p.resentLoad[b]!)}</>}
                     {" · "}{ms(p.min[b])} / <b>{ms(p.p50[b])}</b> / {ms(p.max[b])}
                   </>
                 ) : (

@@ -48,7 +48,7 @@ test("loss shares per protocol, outages, latency", () => {
   expect(s.latMax[0]).toBe(14);
 });
 
-test("rounds during a stream test stay out of the loss", () => {
+test("loss during a stream test is counted apart from the quiet line's", () => {
   const d = makeRun(100, (r, i) => r >= 20 && r < 30 && i === 1);
   addLog(d, { type: "stream", start: 1002, end: 1002.7, server: "s", addr: "a", rate_mbps: 10, secs: 10, packets: 1, lost: 0,
     loss_pct: 0, jitter_ms: 0, worst_100ms_pct: 0, glitches: 0, error: "", dir: "down", got_mbps: 10,
@@ -57,5 +57,8 @@ test("rounds during a stream test stay out of the loss", () => {
   // the window covers 1002 … 1003.0 (end + 0.3 s): rounds 20–29
   expect(s.quiet[2]).toBe(0);
   expect(s.icmp[2]).toBe(0);
+  // hop2-isp, 1 of the 2 ISP-side pings, lost in all 10 rounds: 50% of the bin's probes
+  expect(s.icmpLoad[2]).toBeCloseTo(50);
+  expect(s.icmpLoad[1]).toBe(0);
   expect(s.quiet[1]).toBe(10);
 });

@@ -99,6 +99,6 @@ test("a probe's bins: lost and resent in % of its probes, latency over its answe
     addProbe(d, { t: 1000 + r * 0.1, rtt: [1, 2, 3, r === 0 ? null : r < 3 ? { resent: 300 } : 20 + r] });
   }
   const s = bins(d, groups(d.targets, new Set()), 10, 0, 1, true);
-  expect(s.probes![3]).toEqual({ lost: [10], resent: [20], min: [23], p50: [26], max: [29] });
-  expect(s.probes![0]).toEqual({ lost: [0], resent: [0], min: [1], p50: [1], max: [1] });
+  expect(s.probes![3]).toEqual({ lost: [10], resent: [20], lostLoad: [0], resentLoad: [0], min: [23], p50: [26], max: [29] });
+  expect(s.probes![0]).toEqual({ lost: [0], resent: [0], lostLoad: [0], resentLoad: [0], min: [1], p50: [1], max: [1] });
 });
