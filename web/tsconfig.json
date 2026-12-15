@@ -15,5 +15,5 @@
     "verbatimModuleSyntax": true,
     "types": ["bun"]
   },
-  "include": ["server", "analysis", "schema", "app", "test"]
+  "include": ["server", "analysis", "schema", "app", "test", "scripts"]
 }

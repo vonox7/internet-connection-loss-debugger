@@ -224,3 +224,5 @@ netdiag-logs/
 .DS_Store
 node_modules/
 web/.golden/
+/netdiag-web
+*.bun-build

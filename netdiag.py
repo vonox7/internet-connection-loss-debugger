@@ -56,6 +56,9 @@ import termios
 import threading
 import time
 import tty as ttymode
+import urllib.error
+import urllib.request
+import webbrowser
 from collections import Counter, deque
 
 REPLY_RE = re.compile(r"icmp_seq=(\d+).*?time=([\d.]+) ms")
@@ -3454,6 +3457,13 @@ def cmd_run(args):
         "start": time.time(), "argv": sys.argv[1:], "interval": args.interval, "link": link,
         "link_label": link_label, "iface": iface, "setup": setup,
         "clock": [clock_start] if clock_start else []})
+    if args.web:
+        su.step("Starting the web viewer")
+        try:
+            url, _ = web_viewer(args.out, f"/runs/{stamp}")
+            su.done(f"{url} (stops by itself {WEB_IDLE // 60} min after its last page is closed)")
+        except WebError as e:
+            su.done(f"not started: {e}", "⚠")
     su.step("Starting the probes")
 
     full, link_samples, sampler = None, [], None
@@ -3952,6 +3962,114 @@ def fullscreen(fn, *a):
         sys.stdout.flush()
 
 
+# --- the web viewer (web/, served by Bun) ------------------------------------------------
+
+WEB_PORTS = range(8417, 8427)
+WEB_IDLE = 600      # one started in the background stops this long after its last page closed
+
+
+class WebError(Exception):
+    pass
+
+
+def web_info(port):
+    """What listens on 127.0.0.1:port: a netdiag web viewer ({"app", "logs"}), nothing
+    ("free"), or something else (None)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/info", timeout=1) as r:
+            info = json.load(r)
+        return info if isinstance(info, dict) and info.get("app") == "netdiag-web" else None
+    except urllib.error.URLError as e:
+        return "free" if isinstance(e.reason, ConnectionRefusedError) else None
+    except (OSError, ValueError):
+        return None
+
+
+def web_command():
+    """How to start the viewer: (argv, cwd). The netdiag-web executable next to this script
+    or on the PATH; else Bun with web/ (its packages installed first if missing)."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    exe = os.path.join(here, "netdiag-web")
+    exe = exe if os.access(exe, os.X_OK) else shutil.which("netdiag-web")
+    if exe:
+        return [exe], None
+    web = os.path.join(here, "web")
+    if not os.path.exists(os.path.join(web, "package.json")):
+        raise WebError("no netdiag-web executable next to netdiag.py or on the PATH "
+                       "(README: Web viewer)")
+    home_bun = os.path.expanduser("~/.bun/bin/bun")
+    bun = shutil.which("bun") or (home_bun if os.access(home_bun, os.X_OK) else None)
+    if not bun:
+        raise WebError("needs the netdiag-web executable or Bun (https://bun.sh) "
+                       "(README: Web viewer)")
+    if not os.path.isdir(os.path.join(web, "node_modules")):
+        r = subprocess.run([bun, "install", "--frozen-lockfile"], cwd=web,
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise WebError(f"bun install failed in {web}: "
+                           + (r.stderr.strip().splitlines() or ["?"])[-1])
+    return [bun, "server/index.ts"], web
+
+
+def web_viewer(logs, path="/", background=True, open_browser=True):
+    """Show the run folders in `logs` in the browser: reuse a viewer that serves them, else
+    start one on the first free port. In the background it stops by itself once no page
+    has had it open for WEB_IDLE s. Returns (url, the started process or None)."""
+    logs = os.path.realpath(logs)
+    free = None
+    for port in WEB_PORTS:
+        info = web_info(port)
+        if isinstance(info, dict) and os.path.realpath(info.get("logs", "")) == logs:
+            url = f"http://127.0.0.1:{port}{path}"
+            if open_browser:
+                webbrowser.open(url)
+            return url, None
+        if info == "free" and free is None:
+            free = port
+    if free is None:
+        raise WebError(f"ports {WEB_PORTS[0]}–{WEB_PORTS[-1]} are all taken")
+    argv, cwd = web_command()
+    env = dict(os.environ, NETDIAG_LOGS=logs, PORT=str(free), NODE_ENV="production")
+    if background:
+        env["NETDIAG_WEB_IDLE"] = str(WEB_IDLE)
+    err = tempfile.TemporaryFile()
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL if background else None,
+                            stderr=err if background else None,
+                            start_new_session=background)
+    deadline = time.time() + 15
+    while not isinstance(web_info(free), dict):
+        if proc.poll() is not None:
+            err.seek(0)
+            lines = err.read().decode(errors="replace").strip().splitlines()
+            raise WebError(lines[-1] if lines else f"stopped right away ({proc.returncode})")
+        if time.time() > deadline:
+            proc.terminate()
+            raise WebError("didn't answer within 15 s")
+        time.sleep(0.2)
+    url = f"http://127.0.0.1:{free}{path}"
+    if open_browser:
+        webbrowser.open(url)
+    return url, proc
+
+
+def cmd_web(args):
+    """The web viewer over the saved runs, until Ctrl+C."""
+    try:
+        url, proc = web_viewer(args.dir, background=False, open_browser=args.open)
+    except WebError as e:
+        sys.exit(f"web viewer: {e}")
+    if not proc:
+        print(f"The web viewer already runs: {url}")
+        return
+    print("Ctrl+C stops it.")
+    try:
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        proc.wait()
+
+
 def cmd_view(args):
     """Show a saved run in the dashboard, like a live run."""
     if not sys.stdout.isatty() or not sys.stdin.isatty():
@@ -3967,7 +4085,9 @@ router, the ISP's routers and four internet destinations at the same moment.
   ./netdiag.py run              start a test (Ctrl+C stops it and writes the report)
   ./netdiag.py run -d 3600      … for one hour         -i 0.2   probe every 200 ms
   ./netdiag.py run --ont IP     with a separate ONT/modem in front of the router
+  ./netdiag.py run --web        … and watch it in the browser too
   ./netdiag.py view DIR         look at a saved run in the same screens
+  ./netdiag.py web              look at the saved runs in the browser
   ./netdiag.py report DIR       write a saved run's report again
   ./netdiag.py summarize        compare all saved runs in one table
   ./netdiag.py run -h           all options"""
@@ -4780,7 +4900,14 @@ def build_parser():
                    "regularly, e.g. one that reads the ONT's optical values")
     r.add_argument("--status-every", type=int, default=300, help="seconds between --status-cmd runs")
     r.add_argument("--out", default="netdiag-logs")
+    r.add_argument("--web", action="store_true",
+                   help="also show the run in the browser (the web viewer: netdiag-web, or Bun "
+                        "with web/)")
     r.set_defaults(func=cmd_run)
+    wb = sub.add_parser("web", help="look at the saved runs in the browser, until Ctrl+C")
+    wb.add_argument("dir", nargs="?", default="netdiag-logs", help="the folder of the runs")
+    wb.add_argument("--no-open", dest="open", action="store_false", help="don't open the browser")
+    wb.set_defaults(func=cmd_web)
     rp = sub.add_parser("report", help="analyze a saved run again with this version")
     rp.add_argument("dir", help="the run's folder, e.g. netdiag-logs/20261109-231641")
     rp.set_defaults(func=cmd_report)

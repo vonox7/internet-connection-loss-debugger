@@ -1,0 +1,33 @@
+# A tag v* → a GitHub release with the web viewer as one executable per Mac (Apple silicon,
+# Intel), built from that tag. netdiag.py itself needs nothing built.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  web:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      # the comparisons with Python's results need saved runs, which stay private: skipped here
+      - run: bun test
+      - run: bun run build:release
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/netdiag-web-darwin-arm64 dist/netdiag-web-darwin-x64 \
+            --title "$GITHUB_REF_NAME" --generate-notes

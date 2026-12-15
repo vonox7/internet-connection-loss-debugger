@@ -12,10 +12,54 @@ import type { LoadedRun } from "./store.ts";
 import { liveResponse } from "./live.ts";
 import { Analyzer, type AnalysisResult } from "./analysis.ts";
 
-const LOGS = resolve(process.env.NETDIAG_LOGS ?? resolve(import.meta.dir, "../../netdiag-logs"));
+// The run folders: the argument, else NETDIAG_LOGS, else netdiag-logs where netdiag.py puts
+// it: next to the source (bun run dev / start in web/), or in the current folder for the
+// compiled executable (which has no source folder: its files are in /$bunfs).
+const COMPILED = import.meta.dir.includes("$bunfs");
+const LOGS = resolve(
+  process.argv[2] ?? process.env.NETDIAG_LOGS ?? (COMPILED ? "netdiag-logs" : resolve(import.meta.dir, "../../netdiag-logs")),
+);
 const PORT = Number(process.env.PORT ?? 8417);
 const store = new RunStore(LOGS);
 
+// Started in the background (netdiag.py run --web), the server quits by itself once no
+// browser tab has had it open for NETDIAG_WEB_IDLE seconds: every open page keeps one
+// /api/hello connection.
+const IDLE_S = Number(process.env.NETDIAG_WEB_IDLE ?? 0);
+let pages = 0;
+let lastPage = Date.now();
+if (IDLE_S > 0) {
+  setInterval(() => {
+    if (pages === 0 && Date.now() - lastPage > IDLE_S * 1000) {
+      console.log(`netdiag web: no page open for ${IDLE_S} s, stopping`);
+      process.exit(0);
+    }
+  }, 5000).unref();
+}
+
+function hello(): Response {
+  let ping: ReturnType<typeof setInterval>;
+  const bye = () => {
+    clearInterval(ping);
+    pages--;
+    lastPage = Date.now();
+  };
+  pages++;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      const enc = new TextEncoder();
+      c.enqueue(enc.encode(": hello\n\n"));
+      // a comment now and then keeps the connection open (and finds one that is gone)
+      ping = setInterval(() => {
+        try {
+          c.enqueue(enc.encode(": ping\n\n"));
+        } catch {}
+      }, 20000);
+    },
+    cancel: bye,
+  });
+  return new Response(stream, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
+}
 
 const analyzer = new Analyzer();
 
@@ -92,7 +136,19 @@ const num = (v: string | null): number | undefined => {
   return Number.isFinite(x) ? x : undefined;
 };
 
-const server = Bun.serve({
+function serve(): ReturnType<typeof Bun.serve> {
+  try {
+    return start();
+  } catch (e) {
+    if ((e as { code?: string }).code === "EADDRINUSE") {
+      console.error(`netdiag web: port ${PORT} is taken (another netdiag web?); PORT=… picks another`);
+      process.exit(1);
+    }
+    throw e;
+  }
+}
+
+const start = () => Bun.serve({
   hostname: "127.0.0.1",
   port: PORT,
   development: process.env.NODE_ENV !== "production" && { hmr: true, console: true },
@@ -100,6 +156,12 @@ const server = Bun.serve({
     "/": index,
     "/runs/*": index,
     "/api/runs": async () => json(await store.list()),
+    // what netdiag.py asks before it starts a server of its own
+    "/api/info": () => json({ app: "netdiag-web", logs: LOGS }),
+    "/api/hello": (req, server) => {
+      server.timeout(req, 0); // no idle timeout for this long-lived stream
+      return hello();
+    },
     "/api/runs/:id/meta": async (req) => {
       const r = await store.get(req.params.id);
       return r ? json(meta(r, await analyzer.get(r))) : notFound();
@@ -126,4 +188,5 @@ const server = Bun.serve({
   },
 });
 
+const server = serve();
 console.log(`netdiag web: ${server.url}  (runs from ${LOGS})`);

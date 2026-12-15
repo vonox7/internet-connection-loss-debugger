@@ -130,12 +130,35 @@ sharing.
 
 ### Web viewer
 
-`web/` is a viewer for the saved runs in the browser (it reads `netdiag-logs/`, nothing else;
-needs [Bun](https://bun.sh)):
+The runs can also be looked at in the browser, a running one included:
+
+```sh
+./netdiag.py run --web        # a test, shown in the browser too
+./netdiag.py web              # the saved runs, until Ctrl+C
+```
+
+This needs either the `netdiag-web` executable or [Bun](https://bun.sh). The executable has
+everything inside. Get it from the
+[releases](https://github.com/vonox7/internet-connection-loss-debugger/releases) and put it
+next to `netdiag.py` or on your PATH:
+
+```sh
+curl -Lo netdiag-web https://github.com/vonox7/internet-connection-loss-debugger/releases/latest/download/netdiag-web-darwin-arm64   # Intel Mac: …-darwin-x64
+chmod +x netdiag-web
+```
+
+(Downloaded with a browser instead, macOS blocks it as unsigned:
+`xattr -d com.apple.quarantine netdiag-web`.) Without the executable, `netdiag.py` runs
+`web/` with Bun and installs its packages the first time.
+
+`run --web` starts the viewer in the background (or uses one that already shows the same
+folder) and opens the run's page. The viewer stops by itself 10 minutes after its last page
+is closed. To work on the viewer itself:
 
 ```sh
 cd web && bun install
-bun run start          # http://127.0.0.1:8417  (bun run dev: reloads on changes)
+bun run dev            # http://127.0.0.1:8417, reloads on changes (bun run start: without)
+bun run build          # web/dist/netdiag-web, the executable for this Mac
 ```
 
 It lists the runs and shows a run's overview (where the loss starts, loss per part of the
@@ -146,8 +169,10 @@ the rest, as the terminal's views do: Probes (every probe, and all events), Test
 The viewer has its own copy of the analysis (in TypeScript, the same results as `report`),
 so a run that was cut off gets its results too, and a running one shows its results so far
 (redone every 15 s). For a cut-off run without a report it writes `summary.json`, so
-`summarize` includes it. It listens on 127.0.0.1 only, as the runs contain IP addresses.
-`NETDIAG_LOGS` and `PORT` change the folder and the port.
+`summarize` includes it; it writes nothing else. It listens on 127.0.0.1 only, as the runs
+contain IP addresses. `netdiag-web DIR` (or `NETDIAG_LOGS`) and `PORT` change the folder of
+the runs (default `netdiag-logs`) and the port. A tag `v*` makes a release with both
+executables (`.github/workflows/release.yml`).
 
 Look at a saved run in the same screens as a live one (also from the start screen: pick it
 and press Enter):
