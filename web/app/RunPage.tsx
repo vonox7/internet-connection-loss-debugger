@@ -5,6 +5,8 @@ import { api } from "./api.ts";
 import { StateBadge } from "./RunList.tsx";
 import { clock, ms, pct, span, startTime } from "./format.ts";
 import { Timeline } from "./Timeline.tsx";
+import { LossIntervals, LossPerHour } from "./Intervals.tsx";
+import { significance } from "../analysis/timers.ts";
 import { type View, useLive } from "./live.ts";
 import { useDetails } from "./details.ts";
 import { ProbesTab } from "./ProbesTab.tsx";
@@ -50,7 +52,7 @@ export function RunPage({ id }: { id: string }) {
   // the Probes tab's charts need every probe's bins: only asked for there
   const live = useLive(id, view, bins || (first && first.rounds < 2 ? 1000 : 0), tab === "probes");
   const meta = live.meta ?? first;
-  const det = useDetails(id, meta?.report?.at, tab !== "overview");
+  const det = useDetails(id, meta?.report?.at, true);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -118,7 +120,15 @@ export function RunPage({ id }: { id: string }) {
             onZoom={zoom}
             onReset={() => setView({ kind: "all" })}
             onBins={setBins}
+            timerLoss={det.details?.timerLoss}
+            timers={det.details?.intervals[0]?.found.filter((c) => significance(c) === 2).map((c) => c.period)}
           />
+        )}
+        {meta && tab === "overview" && det.details && live.series && (
+          <>
+            <LossPerHour tables={det.details.lossPerHour} keys={new Set((["icmp", "tcp", "udp"] as const).filter((k) => live.series!.groups[k].length))} />
+            <LossIntervals views={det.details.intervals} />
+          </>
         )}
         {meta && tab === "overview" && meta.rounds < 2 && <p className="muted">Waiting for the first probe rounds…</p>}
       </main>

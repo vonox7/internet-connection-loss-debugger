@@ -12,6 +12,9 @@ export const LOSS = "#c4161c";
 export const RESENT = "#c99700";
 export const BLUE = "#0072b2";
 export const LOAD = "#e8e8ec";
+/** loss at the first regular timer, and at any further one (the TUI's blue and green) */
+export const TIMER = "#0072b2";
+export const OTHER_TIMER = "#009e73";
 
 /** Device pixels per CSS pixel, kept up to date when the window moves to another screen. */
 export function useDevicePixelRatio(): number {
@@ -75,9 +78,36 @@ interface Props {
   onReset: () => void;
   /** how many bins the charts can show: one per physical pixel of the plot area */
   onBins: (bins: number) => void;
+  /** ping losses at a statistically significant timer: [send time, share lost, timer] */
+  timerLoss?: [number, number, number][];
+  /** the statistically significant timers' periods (s), first one first */
+  timers?: number[];
 }
 
-export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }: Props) {
+/** Per bin, % of its probes lost at the first timer and at the others. */
+function timerShares(s: Series, loss: [number, number, number][]): [number[], number[]] {
+  const first = s.t0.map(() => 0), other = s.t0.map(() => 0);
+  for (const [t, share, k] of loss) {
+    // the last bin starting at or before t
+    let lo = 0, hi = s.t0.length - 1;
+    if (hi < 0 || t < s.t0[0]!) continue;
+    while (lo < hi) {
+      const m = (lo + hi + 1) >> 1;
+      if (s.t0[m]! <= t) lo = m;
+      else hi = m - 1;
+    }
+    if (t > s.t1[lo]!) continue;
+    (k ? other : first)[lo]! += share;
+  }
+  for (let b = 0; b < first.length; b++) {
+    const n = s.rounds[b]! || 1;
+    first[b] = (100 * first[b]!) / n;
+    other[b] = (100 * other[b]!) / n;
+  }
+  return [first, other];
+}
+
+export function Timeline({ meta, series, error, view, onZoom, onReset, onBins, timerLoss, timers = [] }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const dpr = useDevicePixelRatio();
@@ -96,6 +126,8 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
     [meta.loadWindows],
   );
 
+  const shares = useMemo(() => (series && timerLoss?.length ? timerShares(series, timerLoss) : null), [series, timerLoss]);
+
   const charts = useMemo(() => {
     if (!series) return [];
     const s = series;
@@ -108,7 +140,15 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
         y: lossY(s.icmp.map((v, i) => v + s.icmpLoad[i]!)),
         marks: [
           ...loadMarks,
-          Plot.areaY(rows(s, (i) => ({ v: s.icmp[i]! + s.icmpLoad[i]! })), { x: "t", y: "v", curve: "step-after", fill: LOSS, clip: true }),
+          // bottom up: the first timer, the other timers, the random rest
+          Plot.areaY([
+            ...(shares ? rows(s, (i) => ({ v: shares[0][i]!, kind: "timer" })) : []),
+            ...(shares ? rows(s, (i) => ({ v: shares[1][i]!, kind: "other" })) : []),
+            ...rows(s, (i) => ({ v: Math.max(0, s.icmp[i]! + s.icmpLoad[i]! - (shares ? shares[0][i]! + shares[1][i]! : 0)), kind: "random" })),
+          ], {
+            x: "t", y: "v", z: "kind", fill: (d: Row) => (d.kind === "timer" ? TIMER : d.kind === "other" ? OTHER_TIMER : LOSS),
+            curve: "step-after", order: ["timer", "other", "random"], clip: true,
+          }),
           Plot.dot(outages, { x: "t", frameAnchor: "top", symbol: "triangle2", r: 3, fill: "#1d1d1f", rotate: 180, clip: true }),
           Plot.ruleY([0]),
         ],
@@ -157,7 +197,7 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
       });
     }
     return out;
-  }, [series, loadMarks]);
+  }, [series, loadMarks, shares]);
 
   const i = series && hover !== null ? binAt(series, hover) : null;
   const k = series?.roundsPerBin ?? 1;
@@ -178,6 +218,7 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
           <>
             {clock(series.t0[i]!, true, k * series.interval < 1)}–{clock(series.t1[i]!, true, k * series.interval < 1)}
             {series.groups.icmp.length > 0 && <> · ping <b className={series.icmp[i]! + series.icmpLoad[i]! > 0 ? "loss" : ""}>{pct(series.icmp[i]! + series.icmpLoad[i]!)}</b></>}
+            {shares && shares[0][i]! + shares[1][i]! > 0 && <> (at a timer {pct(shares[0][i]! + shares[1][i]!)})</>}
             {series.groups.tcp.length > 0 && <> · TCP lost {pct(series.tcpLost[i]! + series.tcpLostLoad[i]!)}, resent {pct(series.tcpResent[i]! + series.tcpResentLoad[i]!)}</>}
             {series.groups.udp.length > 0 && <> · UDP {pct(series.udp[i]! + series.udpLoad[i]!)}</>}
             {series.outages[i]! > 0 && <> · <b>{series.outages[i]} full outages</b></>}
@@ -207,7 +248,9 @@ export function Timeline({ meta, series, error, view, onZoom, onReset, onBins }:
       ))}
       {series && (
         <div className="legend" style={{ marginTop: 6 }}>
-          <span><i style={{ background: LOSS }} />lost</span>
+          <span><i style={{ background: LOSS }} />lost{timers.length > 0 && series.groups.icmp.length > 0 && " (ping: random loss)"}</span>
+          {timers.length > 0 && series.groups.icmp.length > 0 && <span><i style={{ background: TIMER }} />at the timer every {timers[0]} s</span>}
+          {timers.length > 1 && series.groups.icmp.length > 0 && <span><i style={{ background: OTHER_TIMER }} />at the other timers (every {timers.slice(1).join(", ")} s)</span>}
           {series.groups.tcp.length > 0 && <span><i style={{ background: RESENT }} />TCP resent</span>}
           {meta.loadWindows.length > 0 && <span><i style={{ background: LOAD }} />during a stream test</span>}
         </div>

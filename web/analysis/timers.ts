@@ -228,3 +228,55 @@ function periodicOf(best: Candidate, times: number[], start: number): Periodic {
 }
 
 export { off as cycleOffset };
+
+/** One view of the loss intervals (scan_views in netdiag.py): the whole run or its last
+ *  minutes, with the candidates found, best first. */
+export interface IntervalView {
+  label: string;
+  start: number;
+  end: number;
+  /** losses (rounds with a loss, a burst counting once) */
+  losses: number;
+  /** the probe interval (s) */
+  interval: number;
+  found: Candidate[];
+}
+
+/** Loss intervals for the whole run and, once it's long enough, the last `windowS` seconds
+ *  (null: whole run only). Candidates: all (possibly) significant ones, filled up to `guesses`
+ *  with the best others. As scan_views in netdiag.py. */
+export function scanViews(lossT: number[], first: number, end: number, interval: number, windowS: number | null, guesses: number, windows: LoadWindow[]): IntervalView[] {
+  const views: [string, number][] = [["whole run", first]];
+  // the moment of a timer can drift
+  if (windowS && end - first > 2 * windowS) views.push([`last ${Math.floor(windowS / 60)} min`, end - windowS]);
+  const grid = streamGrid(windows);
+  return views.map(([label, start]) => {
+    const loaded = loadedShare(windows, start, end);
+    let times = lossT.filter((t) => t >= start);
+    const losses = times.filter((t, i) => !i || t - times[i - 1]! > 0.3).length;
+    const found: Candidate[] = [];
+    let masked = 0;
+    while (found.length < 8) {
+      const cands = periodScan(times, start, end, interval, 300, masked, loaded, grid);
+      // the best guesses, plus any further (possibly) significant ones
+      if (!cands.length || (found.length >= guesses && !significance(cands[0]!))) break;
+      const c = cands[0]!;
+      c.drift = phaseDrift(c, times);
+      found.push(c);
+      times = times.filter((t) => Math.abs(off(t, c.phase, c.period)) > c.window);
+      masked = Math.min(0.9, masked + 2 * c.window / c.period);
+    }
+    return { label, start, end, losses, interval, found };
+  });
+}
+
+/** Is a loss at time `t` one of timer `c`'s (within its window around its moment, following
+ *  the drift if there is one)? at_timer in netdiag.py. */
+export function atTimer(c: Pick<Candidate, "period" | "phase" | "window" | "drift" | "drift_fit">, t: number): boolean {
+  let d = off(t, c.phase, c.period);
+  if (c.drift && c.drift_fit) {
+    const [mt, md, slope] = c.drift_fit;
+    d -= md + slope * (t - mt);
+  }
+  return Math.abs(d) <= c.window;
+}

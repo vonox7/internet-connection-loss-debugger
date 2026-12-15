@@ -2,12 +2,13 @@
 // quiet vs load table, the trend charts, routes and markings. From the same pass over the
 // rounds as the summary (analysis/summary.ts).
 
-import { RANK_DEST, isIcmp } from "../schema/files.ts";
-import { type RunData, RESENT, rounds } from "./model.ts";
+import { RANK_DEST, RANK_ONT, isIcmp } from "../schema/files.ts";
+import { type RunData, RESENT, loadWindows, rounds } from "./model.ts";
+import { type HourTable, lossPerHour } from "./overtime.ts";
 import { moreLoss } from "./summary.ts";
 import { TRAFFIC_LEVELS, type Tracker, probeKbps } from "./tracker.ts";
 import { type TrendChart, trendCharts, trends } from "./trends.ts";
-import type { Candidate } from "./timers.ts";
+import { type Candidate, type IntervalView, atTimer, scanViews, significance } from "./timers.ts";
 
 export interface LoadCell {
   lossPct: number;
@@ -32,6 +33,14 @@ export interface RunDetails {
   trends: TrendChart[];
   /** the statistically significant timers, to tag the losses at their moments */
   timers: { period: number; phase: number; window: number; drift: number | null; drift_fit: [number, number, number] | null }[];
+  /** the regular loss intervals: the whole run and, on a run over 10 min, its last 5 min
+   *  (the TUI's Timeline view); the rows to show, best first */
+  intervals: IntervalView[];
+  /** per protocol the ISP side's loss per hour, ping split by timer */
+  lossPerHour: HourTable[];
+  /** ping losses at a statistically significant timer: [send time, share of the ISP-side
+   *  pings lost, the timer's index] */
+  timerLoss: [number, number, number][];
   raw: {
     /** per ICMP target: name, reply TTL, its changes, reply markings (TOS byte: count) */
     routes: { name: string; ttl: number | null; changes: number; lastChange: number | null; tos: [number, number][] }[];
@@ -51,7 +60,7 @@ function pct(sorted: Float64Array, p: number): number | null {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (k - lo);
 }
 
-export function details(d: RunData, tr: Tracker, tzMinutes: number, timers: Candidate[] = []): RunDetails {
+export function details(d: RunData, tr: Tracker, tzMinutes: number, timers: Candidate[] = [], live = false): RunDetails {
   const n = rounds(d);
   const T = d.targets;
   const buf = new Float64Array(n);
@@ -125,8 +134,38 @@ export function details(d: RunData, tr: Tracker, tzMinutes: number, timers: Cand
     };
   }
   const q = [...d.quality.values()].sort((a, b) => a[0] - b[0]).slice(-5);
+  // the regular loss intervals, as the TUI's Timeline view
+  const ts = d.t.view();
+  const first = ts[0]!, last = ts[n - 1]!;
+  const windows = loadWindows(d);
+  const views = scanViews(tr.lossT, first, last, d.run.interval, 300, 5, windows);
+  const whole = views[0]!.found;
+  const intervals = views.map((v) => {
+    // the (possibly) significant ones; the whole run fills up to 4 rows with the best guesses,
+    // the last minutes show just the best guess without any
+    let found = v.found;
+    if (v.label === "whole run") found = found.filter((c, i) => significance(c) || i < 4);
+    else {
+      const sig = found.filter((c) => significance(c));
+      found = sig.length ? sig : found.slice(0, 1);
+    }
+    return { ...v, found };
+  });
+  const sig = whole.filter((c) => significance(c) === 2);
+  const timerLoss: [number, number, number][] = [];
+  for (const [t, share] of tr.ispLoss.icmp) {
+    const k = sig.findIndex((c) => atTimer(c, t));
+    if (k >= 0) timerLoss.push([t, share, k]);
+  }
+  const isp = T.filter((t) => t.rank > RANK_ONT);
+  const has = { icmp: isp.some(isIcmp), tcp: isp.some((t) => !!t.port), udp: isp.some((t) => !!t.udp) };
+  const perHour = lossPerHour(tr.ispLoss, first, last, d.run.interval, whole, live, windows, tzMinutes, has);
+
   return {
     probes,
+    intervals,
+    lossPerHour: perHour,
+    timerLoss,
     load: { groups, rows },
     trends: trendCharts(trends(d, tr), tzMinutes),
     timers: timers.map((c) => ({ period: c.period, phase: c.phase, window: c.window, drift: c.drift ?? null, drift_fit: c.drift_fit ?? null })),

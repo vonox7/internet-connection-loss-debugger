@@ -1,5 +1,5 @@
 // The Trends: per topic one chart over the run and a table per series (mean, the middle 80 %
-// of its time slots, the first and the last hour), as the TUI's Trends views and the report.
+// of its time slots), as the TUI's Trends views and the report.
 
 import { useEffect, useRef, useState } from "react";
 import * as Plot from "@observablehq/plot";
@@ -74,7 +74,7 @@ function Chart({ c }: { c: TrendChart }) {
       <div ref={box} />
       <table className="grid">
         <thead>
-          <tr><th /><th className="num">mean</th><th className="num" title="the middle 80 % of the slots' values">range (10–90 %)</th><th className="num">start</th><th className="num">end</th></tr>
+          <tr><th /><th className="num">mean</th><th className="num" title="the middle 80 % of the slots' values">range (10–90 %)</th></tr>
         </thead>
         <tbody>
           {c.series.map((s, i) => (
@@ -82,8 +82,6 @@ function Chart({ c }: { c: TrendChart }) {
               <td><span className="key" style={{ background: SERIES[i % SERIES.length] }} />{s.label}</td>
               <td className="num">{fmt(c.unit, s.mean)}</td>
               <td className="num">{s.lo === null ? "–" : `${fmt(c.unit, s.lo)} – ${fmt(c.unit, s.hi)}`}</td>
-              <td className="num">{fmt(c.unit, s.start)}</td>
-              <td className="num">{fmt(c.unit, s.end)}</td>
             </tr>
           ))}
         </tbody>
@@ -102,8 +100,7 @@ export function TrendsTab({ charts }: { charts: TrendChart[] }) {
   return (
     <section>
       <p className="muted">
-        What changed over the run, and what didn't. Start and end: the first and the last hour (a quarter of a shorter run). Rounds during a stream
-        test are left out. Click a row to pick out its line.
+        What changed over the run, and what didn't. Rounds during a stream test are left out. Click a row to pick out its line.
       </p>
       <h2>Loss and latency</h2>
       <TrendCharts charts={charts} parts={["loss"]} />

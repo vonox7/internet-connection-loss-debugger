@@ -43,7 +43,7 @@ async function run(dir: string): Promise<AnalysisResult | null> {
     await atomicWrite(join(dir, "summary.json"), JSON.stringify(summary, null, 1));
   }
   // the local clock's offset: the trends' slots start on the local hour
-  const det = details(d, a.tracker, -new Date().getTimezoneOffset(), a.timers);
+  const det = details(d, a.tracker, -new Date().getTimezoneOffset(), a.timers, live);
   return { rounds: n, state: r.state, live, at: Date.now(), summary, events: a.events, details: det };
 }
 

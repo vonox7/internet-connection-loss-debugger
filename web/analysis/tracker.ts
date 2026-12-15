@@ -81,6 +81,8 @@ export function segmentFor(prevRank: number, nextRank: number): string {
   return "isp";
 }
 
+export type IspKind = "icmp" | "tcpLost" | "tcpResent" | "udp";
+
 const isLost = (v: number) => Number.isNaN(v) || v === RESENT;
 /** an RTT (not lost, not resent) */
 const isRtt = (v: number) => !Number.isNaN(v) && v !== RESENT;
@@ -98,6 +100,9 @@ export class Tracker {
   dead = new Set<number>();
   /** send times of rounds with a loss */
   lossT: number[] = [];
+  /** per round with a loss, the share of the ISP-side probes (after the home router / ONT)
+   *  of each kind lost, for the loss over time (isp_loss in netdiag.py): [t, share] */
+  ispLoss: Record<IspKind, [number, number][]> = { icmp: [], tcpLost: [], tcpResent: [], udp: [] };
   lost: number[];
   resent: number[];
   /** probes standing in for a call / game stream: STUN, else the other UDP probes, else ping */
@@ -255,6 +260,28 @@ export class Tracker {
       }
       if (lost) {
         this.lossT.push(t);
+        // ISP side = everything after the home router / ONT
+        let icmp = 0, tcp = 0, udp = 0, icmpBad = 0, tcpLost = 0, tcpResent = 0, udpBad = 0;
+        for (const i of alive) {
+          const x = T[i]!;
+          if (x.rank <= RANK_ONT) continue;
+          const v = rtt[i]![n]!;
+          if (this.icmp[i]) {
+            icmp++;
+            if (Number.isNaN(v)) icmpBad++;
+          } else if (x.port) {
+            tcp++;
+            if (Number.isNaN(v)) tcpLost++;
+            else if (v === RESENT) tcpResent++;
+          } else if (x.udp) {
+            udp++;
+            if (Number.isNaN(v)) udpBad++;
+          }
+        }
+        if (icmpBad) this.ispLoss.icmp.push([t, icmpBad / icmp]);
+        if (tcpLost) this.ispLoss.tcpLost.push([t, tcpLost / tcp]);
+        if (tcpResent) this.ispLoss.tcpResent.push([t, tcpResent / tcp]);
+        if (udpBad) this.ispLoss.udp.push([t, udpBad / udp]);
         this.feed("loss", n, lost, alive);
       }
       if (spiky) this.feed("spike", n, spiky, alive);

@@ -98,3 +98,11 @@ table.grid tr.dim td { color: var(--faint); }
 
 .probe-chart { margin-top: 4px; }
 .probe-chart .probe-values { float: right; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* the loss per hour and the regular loss intervals, below the loss over time */
+.hour-tables { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: flex-start; }
+table.hour-table th:first-child { color: var(--fg); font-weight: 600; }
+table.hour-table tr.total td { font-weight: 600; }
+.swatch { display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: baseline; }
+.interval-view { margin: 10px 0 14px; }
+.interval-view table.grid { margin-top: 4px; }
