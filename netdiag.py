@@ -2002,7 +2002,9 @@ def bar_chart(cols, start, use_color, height, axis, colors):
             else:
                 row += color(SPARK[fill], colors[max(range(len(parts)), key=lambda i: share[i])],
                              use_color)
-        label = f"{peak:5.2f}% ┤" if r == height - 1 else "       │"
+        # as wide as the axis below it at any size (100%: a full outage)
+        top = f"{peak:.2f}" if peak < 10 else f"{peak:.1f}" if peak < 100 else f"{peak:.0f}"
+        label = f"{top:>5}% ┤" if r == height - 1 else "       │"
         rows.append(color(label, GREY, use_color) + row)
     if axis:
         rows.append(color("       └" + "─" * len(cols), GREY, use_color))
@@ -3532,11 +3534,13 @@ def cmd_run(args):
         while not prober.stop.wait(max(0.0, t0 + i * args.stream_every - time.time())):
             direction, mbps = cycle[i % len(cycle)]
             prober.stream_now = now = time.time()
-            with prober.lock:      # before the load starts: these rounds are marked
-                prober.stream_windows.append((now, now + args.stream_secs + 25,
-                                              f"{direction} {mbps:g} Mbit/s"))
+            with prober.lock:      # before the load starts: these rounds are marked, until
+                # the test ends, however long it takes (a slow server: a minute and more).
+                # A window that ended earlier would count rounds under load as quiet line:
+                # their losses then sit in a minute whose rounds the real window takes out
+                prober.stream_windows.append((now, math.inf, f"{direction} {mbps:g} Mbit/s"))
             # on disk right away: if the run stops during the test, these rounds still count
-            # as loaded
+            # as loaded (up to a guess of its end)
             log.rec("stream_start", t=now, until=now + args.stream_secs + 25,
                     load=f"{direction} {mbps:g} Mbit/s")
             r, k = stream_test(servers, mbps, args.stream_secs, k, direction)

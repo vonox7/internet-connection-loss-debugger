@@ -160,7 +160,13 @@ export class Tracker {
    *  yet wait for it (a saved run counts them without a traffic level). */
   update(upto: number, live = false): void {
     const d = this.d, T = d.targets, rtt = d.rtt.map((c) => c.view()), ts = d.t.view();
-    const windows = loadWindows(d);
+    // a stream test still running (live, no result yet) loads the line until it ends, however
+    // long that takes: its saved end is only a guess, for a run that stops during the test.
+    // Ended early, it would count rounds under load as quiet line (as netdiag.py's live run
+    // did before: a minute's losses then outnumbered its quiet rounds)
+    const windows = live && d.pendingStream
+      ? [...d.windows, [d.pendingStream[0], Infinity, d.pendingStream[2]] as typeof d.pendingStream]
+      : loadWindows(d);
     const starts = windows.map((w) => w[0]);
     for (let n = this.done; n < upto; n++) {
       if (n === 40 || n === 200 || (n && n % 1000 === 0)) {
