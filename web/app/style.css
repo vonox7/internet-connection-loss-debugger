@@ -95,3 +95,6 @@ table.grid tr.dim td { color: var(--faint); }
 .trend table.grid tr { cursor: pointer; }
 .trend table.grid tr.sel td { font-weight: 600; }
 .trend .key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: 3px; margin-right: 6px; }
+
+.probe-chart { margin-top: 4px; }
+.probe-chart .probe-values { float: right; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }

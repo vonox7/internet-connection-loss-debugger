@@ -8,13 +8,13 @@ import type { View } from "./live.ts";
 import { MARGIN_LEFT, MARGIN_RIGHT, PlotChart } from "./PlotChart.tsx";
 import { clock, ms, pct } from "./format.ts";
 
-const LOSS = "#c4161c";
-const RESENT = "#c99700";
-const BLUE = "#0072b2";
-const LOAD = "#e8e8ec";
+export const LOSS = "#c4161c";
+export const RESENT = "#c99700";
+export const BLUE = "#0072b2";
+export const LOAD = "#e8e8ec";
 
 /** Device pixels per CSS pixel, kept up to date when the window moves to another screen. */
-function useDevicePixelRatio(): number {
+export function useDevicePixelRatio(): number {
   const [dpr, setDpr] = useState(() => devicePixelRatio || 1);
   useEffect(() => {
     const mq = matchMedia(`(resolution: ${dpr}dppx)`);
@@ -38,7 +38,7 @@ export function useWidth(ref: React.RefObject<HTMLElement | null>): number {
 }
 
 /** index of the bin under wall time t */
-function binAt(s: Series, t: number): number | null {
+export function binAt(s: Series, t: number): number | null {
   let lo = 0, hi = s.t0.length - 1;
   if (hi < 0 || t < s.t0[0]! || t > s.t1[hi]!) return null;
   while (lo < hi) {
@@ -49,17 +49,17 @@ function binAt(s: Series, t: number): number | null {
   return lo;
 }
 
-type Row = { t: Date; [k: string]: number | Date | null | string };
+export type Row = { t: Date; [k: string]: number | Date | null | string };
 
 /** step-after needs one more point at the end of the last bin */
-function rows(s: Series, pick: (i: number) => Record<string, number | null | string>): Row[] {
+export function rows(s: Series, pick: (i: number) => Record<string, number | null | string>): Row[] {
   const out: Row[] = s.t0.map((t, i) => ({ t: new Date(t * 1000), ...pick(i) }));
   const last = s.t0.length - 1;
   if (last >= 0) out.push({ t: new Date(s.t1[last]! * 1000), ...pick(last) });
   return out;
 }
 
-function niceMax(values: number[], floor: number): number {
+export function niceMax(values: number[], floor: number): number {
   let m = floor;
   for (const v of values) if (v > m) m = v;
   return m;

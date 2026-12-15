@@ -179,7 +179,7 @@ const start = () => Bun.serve({
       if (!r) return notFound();
       const q = new URL(req.url).searchParams;
       const g = groups(r.data.targets, silent(r, analyzer.peek(r)));
-      return json(series(r.data, g, { from: num(q.get("from")), to: num(q.get("to")), bins: num(q.get("bins")) ?? 1000 }));
+      return json(series(r.data, g, { from: num(q.get("from")), to: num(q.get("to")), bins: num(q.get("bins")) ?? 1000 }, q.get("probes") === "1"));
     },
   },
   error(e) {

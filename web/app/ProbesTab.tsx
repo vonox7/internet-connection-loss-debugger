@@ -33,7 +33,10 @@ const columns = helper.columns([
   helper.accessor("sent", { header: "probes" }),
 ]);
 
-export function ProbesTab({ meta, details }: { meta: RunMeta; details: RunDetailsResponse }) {
+/** `children`: the charts of every probe, drawn in the table's order (as it is sorted) */
+export function ProbesTab({ meta, details, children }: {
+  meta: RunMeta; details: RunDetailsResponse; children?: (order: number[]) => React.ReactNode;
+}) {
   const data = useMemo<Row[]>(() => meta.targets.map((t, i) => {
     const x = meta.run.targets[i]!;
     return {
@@ -82,6 +85,7 @@ export function ProbesTab({ meta, details }: { meta: RunMeta; details: RunDetail
           })}
         </tbody>
       </table>
+      {children?.(rows.map((r) => r.original.order))}
       <h2>Events</h2>
       <Events meta={meta} events={details.events} timers={details.timers} />
     </section>

@@ -164,8 +164,8 @@ bun run build          # web/dist/netdiag-web, the executable for this Mac
 It lists the runs and shows a run's overview (where the loss starts, loss per part of the
 path) and its loss and latency over time: drag in a chart to zoom in, double-click to zoom
 out. A running run updates every second; zoom to its end and the view follows it. Tabs show
-the rest, as the terminal's views do: Probes (every probe, and all events), Tests, Load
-(real-time, quiet vs load, stream tests), Trends, Raw.
+the rest, as the terminal's views do: Probes (every probe, its loss and latency over time,
+and all events), Tests, Load (real-time, quiet vs load, stream tests), Trends, Raw.
 The viewer has its own copy of the analysis (in TypeScript, the same results as `report`),
 so a run that was cut off gets its results too, and a running one shows its results so far
 (redone every 15 s). For a cut-off run without a report it writes `summary.json`, so

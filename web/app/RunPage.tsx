@@ -8,6 +8,7 @@ import { Timeline } from "./Timeline.tsx";
 import { type View, useLive } from "./live.ts";
 import { useDetails } from "./details.ts";
 import { ProbesTab } from "./ProbesTab.tsx";
+import { ProbeCharts } from "./ProbeCharts.tsx";
 import { LoadTab, TestsTab } from "./TopicTabs.tsx";
 import { TrendsTab } from "./TrendsTab.tsx";
 import { RawTab } from "./RawTab.tsx";
@@ -45,9 +46,10 @@ export function RunPage({ id }: { id: string }) {
   const [bins, setBins] = useState(0);
   // the first meta comes by itself, so the page shows before the charts know their width;
   // a run without 2 rounds yet has no charts: its updates come at a default width
-  const live = useLive(id, view, bins || (first && first.rounds < 2 ? 1000 : 0));
-  const meta = live.meta ?? first;
   const [tab, setTab] = useTab();
+  // the Probes tab's charts need every probe's bins: only asked for there
+  const live = useLive(id, view, bins || (first && first.rounds < 2 ? 1000 : 0), tab === "probes");
+  const meta = live.meta ?? first;
   const det = useDetails(id, meta?.report?.at, tab !== "overview");
 
   useEffect(() => {
@@ -94,7 +96,13 @@ export function RunPage({ id }: { id: string }) {
         {meta && tab !== "overview" && (
           !meta.report || !det.details
             ? <p className="muted">{det.error ? `Can't read the analysis: ${det.error}` : "Analyzing…"}</p>
-            : tab === "probes" ? <ProbesTab meta={meta} details={det.details} />
+            : tab === "probes" ? (
+              <ProbesTab meta={meta} details={det.details}>
+                {(order) => meta.rounds >= 2 && (
+                  <ProbeCharts meta={meta} series={live.series} order={order} view={view} onZoom={zoom} onReset={() => setView({ kind: "all" })} onBins={setBins} />
+                )}
+              </ProbesTab>
+            )
             : tab === "tests" ? <TestsTab meta={meta} />
             : tab === "load" ? <LoadTab meta={meta} details={det.details} />
             : tab === "trends" ? <TrendsTab charts={det.details.trends} />

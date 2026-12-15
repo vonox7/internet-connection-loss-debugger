@@ -9,15 +9,16 @@ import type { LoadedRun, RunStore } from "./store.ts";
 import type { AnalysisResult } from "./analysis.ts";
 
 /** What the chart shows: the whole run, the last `follow` seconds, or a fixed range. */
-export type View = { bins: number } & ({ kind: "all" } | { kind: "follow"; seconds: number } | { kind: "range"; from: number; to: number });
+export type View = { bins: number; probes: boolean } & ({ kind: "all" } | { kind: "follow"; seconds: number } | { kind: "range"; from: number; to: number });
 
 export function parseView(q: URLSearchParams): View {
   const bins = Number(q.get("bins")) || 1000;
+  const probes = q.get("probes") === "1";
   const follow = Number(q.get("follow"));
   const from = Number(q.get("from")), to = Number(q.get("to"));
-  if (follow > 0) return { bins, kind: "follow", seconds: follow };
-  if (q.get("from") && q.get("to") && Number.isFinite(from) && Number.isFinite(to)) return { bins, kind: "range", from, to };
-  return { bins, kind: "all" };
+  if (follow > 0) return { bins, probes, kind: "follow", seconds: follow };
+  if (q.get("from") && q.get("to") && Number.isFinite(from) && Number.isFinite(to)) return { bins, probes, kind: "range", from, to };
+  return { bins, probes, kind: "all" };
 }
 
 function range(r: LoadedRun, v: View): { from?: number; to?: number } {
@@ -78,8 +79,8 @@ export function liveResponse(req: Request, server: Server<unknown>, store: RunSt
           const g = groups(d.targets, silent);
           const p = { ...plan(d, { ...range(r, view), bins: view.bins }), shape: shapeKey(r, silent) };
           const u = nextUpdate(last, p);
-          if (u?.kind === "series") send("series", bins(d, g, p.k, p.b0, p.b1));
-          else if (u?.kind === "patch") send("patch", { b0: p.b0, series: bins(d, g, p.k, u.from, p.b1) });
+          if (u?.kind === "series") send("series", bins(d, g, p.k, p.b0, p.b1, view.probes));
+          else if (u?.kind === "patch") send("patch", { b0: p.b0, series: bins(d, g, p.k, u.from, p.b1, view.probes) });
           if (u) sent = true;
           last = p;
           if (r.state !== "running" && a && !a.live && a.rounds === rounds(d)) {

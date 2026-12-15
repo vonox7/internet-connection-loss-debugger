@@ -10,7 +10,7 @@ import { mergeSeries } from "../analysis/bins.ts";
  *  goes), or a fixed range. */
 export type View = { kind: "all" } | { kind: "follow"; seconds: number } | { kind: "range"; from: number; to: number };
 
-export function useLive(id: string, view: View, bins: number) {
+export function useLive(id: string, view: View, bins: number, probes = false) {
   const [meta, setMeta] = useState<RunMeta | null>(null);
   const [series, setSeries] = useState<Series | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -24,6 +24,7 @@ export function useLive(id: string, view: View, bins: number) {
   useEffect(() => {
     if (bins <= 0) return;
     const q = new URLSearchParams({ bins: String(Math.round(bins)) });
+    if (probes) q.set("probes", "1");
     if (view.kind === "follow") q.set("follow", String(view.seconds));
     if (view.kind === "range") {
       q.set("from", String(view.from));
@@ -57,7 +58,7 @@ export function useLive(id: string, view: View, bins: number) {
       clearTimeout(timer);
       es?.close();
     };
-  }, [id, bins, view.kind, view.kind === "follow" ? view.seconds : 0, view.kind === "range" ? view.from : 0, view.kind === "range" ? view.to : 0]);
+  }, [id, bins, probes, view.kind, view.kind === "follow" ? view.seconds : 0, view.kind === "range" ? view.from : 0, view.kind === "range" ? view.to : 0]);
 
   return { meta, series, error, connected };
 }

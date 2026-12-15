@@ -41,7 +41,21 @@ export interface Series {
   latMax: (number | null)[];
   /** names of what's in it, for labels */
   groups: { icmp: string[]; tcp: string[]; udp: string[]; firstHop: string | null };
+  /** per probe (run.json order), when asked for (the Probes tab) */
+  probes?: ProbeBins[];
 }
+
+/** One probe's bins: lost and resent, % of its probes in the quiet rounds (resent = TCP got
+ *  it through on a resend); its answers' fastest / median / slowest ms over all rounds. */
+export interface ProbeBins {
+  lost: number[];
+  resent: number[];
+  min: (number | null)[];
+  p50: (number | null)[];
+  max: (number | null)[];
+}
+
+const PROBE_COLUMNS = ["lost", "resent", "min", "p50", "max"] as const;
 
 /** first index with t[i] >= x in a sorted array */
 export function lowerBound(t: Float64Array, x: number, hi = t.length): number {
@@ -91,13 +105,13 @@ export function plan(d: RunData, req: SeriesRequest): BinPlan {
   return { k, b0: Math.floor(r0 / k), b1: Math.ceil(r1 / k), n };
 }
 
-export function series(d: RunData, g: Groups, req: SeriesRequest): Series {
+export function series(d: RunData, g: Groups, req: SeriesRequest, probes = false): Series {
   const p = plan(d, req);
-  return bins(d, g, p.k, p.b0, p.b1);
+  return bins(d, g, p.k, p.b0, p.b1, probes);
 }
 
 /** Bins b0 … b1 − 1 of k rounds each (a live update recomputes only the last ones). */
-export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number): Series {
+export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number, probes = false): Series {
   const n = rounds(d);
   const t = d.t.view();
   const runStart = n ? t[0]! : d.run.start;
@@ -123,6 +137,10 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number): 
     },
   };
   const lat: number[] = [];
+  const per: ProbeBins[] | undefined = probes
+    ? d.targets.map(() => ({ lost: [], resent: [], min: [], p50: [], max: [] }))
+    : undefined;
+  const answers = new Float64Array(k);
   for (let b = b0; b < b1; b++) {
     const lo = b * k;
     const hi = Math.min(n, lo + k);
@@ -158,6 +176,32 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number): 
       }
     }
     const pct = (x: number) => (quiet ? round3((100 * x) / quiet) : 0);
+    if (per) {
+      for (let i = 0; i < per.length; i++) {
+        const col = rtt[i]!;
+        let lost = 0, resent = 0, m = 0;
+        for (let r = lo; r < hi; r++) {
+          const v = col[r]!;
+          if (v >= 0) answers[m++] = v;
+          if (loaded[r]) continue;
+          if (Number.isNaN(v)) lost++;
+          else if (v === RESENT) resent++;
+        }
+        const pb = per[i]!;
+        pb.lost.push(pct(lost));
+        pb.resent.push(pct(resent));
+        if (m) {
+          const a = answers.subarray(0, m).sort();
+          pb.min.push(round3(a[0]!));
+          pb.p50.push(round3(a[m >> 1]!));
+          pb.max.push(round3(a[m - 1]!));
+        } else {
+          pb.min.push(null);
+          pb.p50.push(null);
+          pb.max.push(null);
+        }
+      }
+    }
     out.t0.push(t[lo]!);
     out.t1.push(hi < n ? t[hi]! : t[hi - 1]! + d.run.interval);
     out.rounds.push(hi - lo);
@@ -178,6 +222,7 @@ export function bins(d: RunData, g: Groups, k: number, b0: number, b1: number): 
       out.latMax.push(null);
     }
   }
+  if (per) out.probes = per;
   return out;
 }
 
@@ -195,6 +240,16 @@ export function mergeSeries(old: Series, patch: Series, b0: number): Series {
   const out = { ...patch, firstBin: start } as Series;
   for (const c of COLUMNS) {
     (out[c] as (number | null)[]) = [...(old[c] as (number | null)[]).slice(a, z), ...(patch[c] as (number | null)[])];
+  }
+  if (old.probes && patch.probes) {
+    out.probes = patch.probes.map((pb, i) => {
+      const o = old.probes![i]!;
+      const m = {} as ProbeBins;
+      for (const c of PROBE_COLUMNS) (m[c] as (number | null)[]) = [...(o[c] as (number | null)[]).slice(a, z), ...(pb[c] as (number | null)[])];
+      return m;
+    });
+  } else if (patch.probes) {
+    return patch; // the old one had no probes: take the patch as it is
   }
   return out;
 }
